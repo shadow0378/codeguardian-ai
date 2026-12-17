@@ -1,0 +1,43 @@
+{
+  "agents": [
+    "../agents/codeguardian-ai.json"
+  ],
+  "candidates": [
+    {
+      "agents": [
+        "../agents/codeguardian-ai.json"
+      ],
+      "description": "Baseline candidate generated from a code-first Omega workflow.",
+      "id": "codeguardian-ai-workflow-baseline",
+      "metadata": {
+        "omega": {
+          "framework": {
+            "bundleId": "codeguardian-ai-framework",
+            "role": "baseline",
+            "workflowId": "codeguardian-ai-workflow"
+          }
+        }
+      },
+      "workflow": "../workflows/codeguardian-ai-workflow.json"
+    }
+  ],
+  "constraints": {
+    "maxFailedSuites": 0,
+    "minImprovement": 0,
+    "minScore": 1,
+    "requireAllPassed": true
+  },
+  "id": "codeguardian-ai-framework-codeguardian-ai-workflow-workflow-optimization",
+  "metadata": {
+    "omega": {
+      "framework": {
+        "bundleId": "codeguardian-ai-framework",
+        "optimizer": "workflow",
+        "workflowId": "codeguardian-ai-workflow"
+      }
+    }
+  },
+  "workflowEvalSuites": [
+    "../workflow-evals/codeguardian-ai-framework-codeguardian-ai-workflow-workflow-eval.json"
+  ]
+}

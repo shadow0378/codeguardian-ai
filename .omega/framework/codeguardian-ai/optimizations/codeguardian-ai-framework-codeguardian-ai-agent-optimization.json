@@ -1,0 +1,38 @@
+{
+  "candidates": [
+    {
+      "description": "Baseline candidate generated from a code-first Omega agent.",
+      "id": "codeguardian-ai-baseline",
+      "metadata": {
+        "omega": {
+          "framework": {
+            "agentId": "codeguardian-ai",
+            "bundleId": "codeguardian-ai-framework",
+            "role": "baseline"
+          }
+        }
+      },
+      "spec": "../agents/codeguardian-ai.json"
+    }
+  ],
+  "constraints": {
+    "maxFailedScenarios": 0,
+    "maxFailedSuites": 0,
+    "minImprovement": 0,
+    "minScore": 1,
+    "requireAllPassed": true
+  },
+  "evalSuites": [
+    "../evals/codeguardian-ai-framework-codeguardian-ai-agent-eval.json"
+  ],
+  "id": "codeguardian-ai-framework-codeguardian-ai-agent-optimization",
+  "metadata": {
+    "omega": {
+      "framework": {
+        "agentId": "codeguardian-ai",
+        "bundleId": "codeguardian-ai-framework",
+        "optimizer": "agent"
+      }
+    }
+  }
+}

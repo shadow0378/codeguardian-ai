@@ -1,0 +1,42 @@
+# Omega configuration
+.omega/*
+!.omega/first-run.json
+!.omega/first-run-evidence.json
+!.omega/framework/
+
+# Node.js dependencies
+node_modules/
+
+# Build files
+dist/
+build/
+*.tsbuildinfo
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Testing
+coverage/
+
+# SonarQube temporary files
+.scannerwork/
+.sonar/
+
+# Temporary files
+tmp/
+temp/
+.cache/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
