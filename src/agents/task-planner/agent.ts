@@ -26,6 +26,8 @@ export interface PlanningReport extends Pick<MorningReport, "run" | "summary" | 
 export interface PlannerOptions {
   /** Bind the scanner's onEvidence record at the trusted call site, never in the scan payload. */
   readonly evidence?: ScanEvidence;
+  /** Only for trusted legacy inputs without rule IDs. Leave disabled for SonarQube scans. */
+  readonly trustedLegacyDiagnostics?: boolean;
   readonly onReport: (report: PlanningReport) => void | Promise<void>;
   readonly onEvent?: (event: AgentExecutionEvent) => void;
   readonly provider?: ModelProvider;
@@ -41,13 +43,13 @@ function revisionProblem({ run }: PlannerInput, evidence?: ScanEvidence) {
   }
 }
 
-// The same ID attached to different issue data is ambiguous, regardless of input order.
-function indexIssues(issues: readonly RepositoryIssue[]) {
-  const index = new Map<string, RepositoryIssue | null>();
-  for (const issue of issues) {
-    const key = issue.issueId.toLowerCase();
+// Compare the entire evidence record as well as the shared issue: conflicting rules are ambiguous.
+function indexIssues<T>(items: readonly T[], issueOf: (item: T) => RepositoryIssue) {
+  const index = new Map<string, T | null>();
+  for (const item of items) {
+    const key = issueOf(item).issueId.toLowerCase();
     const previous = index.get(key);
-    index.set(key, previous === undefined || isDeepStrictEqual(previous, issue) ? issue : null);
+    index.set(key, previous === undefined || isDeepStrictEqual(previous, item) ? item : null);
   }
   return index;
 }
@@ -56,36 +58,38 @@ function decision(issue: RepositoryIssue, code: DecisionCode): PlanningDecision 
   return { issue, code, reason: reasons[code] };
 }
 
-function assess(scan: PlannerInput, evidence: ScanEvidence | undefined, decisions: PlanningDecision[]): {
+function assess(scan: PlannerInput, evidence: ScanEvidence | undefined, decisions: PlanningDecision[],
+                trustedLegacyDiagnostics: boolean): {
   problem: "STALE" | "UNVERIFIED" | undefined; candidates: Candidate[];
 } {
   const problem = revisionProblem(scan, evidence);
   const sources = evidence && isDeepStrictEqual(scan.run, evidence.run)
-    ? evidence.findings.map(finding => finding.issue).filter(isIssue) : [];
+    ? evidence.findings.filter(finding => isIssue(finding.issue)) : [];
   const candidates: Candidate[] = [];
   if (problem) {
     // Agent 1 deliberately withholds unverified issues from ScanResult, even for nonempty scans.
     const excluded = [...scan.issues];
-    const present = indexIssues(excluded);
-    for (const source of sources) {
+    const present = indexIssues(excluded, issue => issue);
+    for (const { issue: source } of sources) {
       if (!present.has(source.issueId.toLowerCase())) excluded.push(source);
     }
     for (const issue of excluded) decisions.push(decision(issue, problem));
     return { problem, candidates };
   }
 
-  const verified = indexIssues(sources);
-  const received = indexIssues(scan.issues);
+  const verified = indexIssues(sources, finding => finding.issue);
+  const received = indexIssues(scan.issues, issue => issue);
   const seen = new Set<string>();
   for (const issue of scan.issues) {
     const key = issue.issueId.toLowerCase();
-    if (!received.get(key) || !isDeepStrictEqual(verified.get(key), issue)) {
+    const source = verified.get(key);
+    if (!received.get(key) || !source || !isDeepStrictEqual(source.issue, issue)) {
       decisions.push(decision(issue, "UNCONFIRMED"));
     } else if (seen.has(key)) {
       decisions.push(decision(issue, "DUPLICATE"));
     } else {
       seen.add(key);
-      const result = classify(issue);
+      const result = classify(issue, source.rule, trustedLegacyDiagnostics);
       if (typeof result === "string") decisions.push(decision(issue, result));
       else candidates.push(result);
     }
@@ -96,6 +100,7 @@ function assess(scan: PlannerInput, evidence: ScanEvidence | undefined, decision
 /** One planner per scanner evidence record. Only newly reserved repairs are returned. */
 export function createTaskPlanner(options: PlannerOptions) {
   const evidence = structuredClone(options.evidence);
+  const trustedLegacyDiagnostics = options.trustedLegacyDiagnostics === true;
   const rank = createRanker(options.provider);
   const reserved = new Map<string, UUID>();
 
@@ -113,7 +118,7 @@ export function createTaskPlanner(options: PlannerOptions) {
     }
     emit("running", "Checking scanner evidence and repair eligibility.");
     const decisions: PlanningDecision[] = [];
-    const { problem, candidates } = assess(scan, evidence, decisions);
+    const { problem, candidates } = assess(scan, evidence, decisions, trustedLegacyDiagnostics);
     const tasks: MaintenanceTask[] = [];
     const claimed: string[] = [];
     try {
