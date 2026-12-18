@@ -50,6 +50,7 @@ for (const [path, objective, source, expected, line] of [
   ["guide.md", "Fix typo", "teh first\nteh second\n", "+the second\n", 2],
   ["src/util.ts", "Remove redundant empty statement", "const n = 1;;\n", "+const n = 1;\n"],
   ["src/util.ts", "Trim trailing whitespace", "const n = '  ';  \n", "+const n = '  ';\n"],
+  ["guide.md", "Trim trailing whitespace", "Keep    internal spaces \n", "+Keep    internal spaces\n"],
   ["guide.md", "Remove trailing whitespace", "First  \nSecond \n", "+Second\n", 2]
 ] as const) {
   test(`${objective} in ${path} preserves surrounding text`, async () => {
@@ -64,6 +65,10 @@ for (const [path, objective, source, code] of [
   ["doc.md", "Fix typo", "Already correct.", "NO_MATCH"],
   ["doc.md", "Fix typo", "teh and teh", "AMBIGUOUS_REPAIR"],
   ["doc.md", "Fix typo", "```ts\nteh\n```", "NO_MATCH"],
+  ["doc.md", "Trim trailing whitespace", "    indented code \n", "NO_MATCH"],
+  ["doc.md", "Trim trailing whitespace", "  \tindented code \n", "NO_MATCH"],
+  ["doc.md", "Trim trailing whitespace", "See `inline code` here \n", "NO_MATCH"],
+  ["doc.md", "Trim trailing whitespace", "See <em>markup</em> here \n", "NO_MATCH"],
   ["doc.md", "Trim trailing whitespace", "Keep hard break  \n", "NO_MATCH"],
   ["doc.md", 'Replace "old" with "new  "', "old\n", "NO_MATCH"],
   ["a.ts", "Trim trailing whitespace", "const text = `one  \ntwo`;", "NO_MATCH"],

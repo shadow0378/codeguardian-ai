@@ -47,7 +47,7 @@ export function propose(task: MaintenanceTask, source: string): { after: string;
       const marker = /^\s*(`{3,}|~{3,})/.exec(text)?.[1];
       if (marker && !fence) fence = marker;
       else if (fence && text.trim().startsWith(fence) && new Set(text.trim()).size === 1) fence = "";
-      if (marker || fence || /^(?: {4}|\s*\t)|[`<>]/.test(text)) continue;
+      if (marker || fence || /^(?: {4}|\s*\t)/.test(text) || /[`<>]/.test(text)) continue;
     }
     if (line !== undefined && i + 1 !== line) continue;
     if (trim) {
