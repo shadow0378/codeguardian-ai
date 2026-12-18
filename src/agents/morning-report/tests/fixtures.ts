@@ -1,12 +1,12 @@
 import type { UUID } from "node:crypto";
 import type { AgentExecutionEvent, ExecutionError, MaintenanceTask, RepairCandidate, RepairResult,
   VerificationResult, WorkflowCheckpoint } from "../../../types.js";
-import { branches, history, offline, page, run } from "../../../integrations/sonarqube/fixtures/analysis.js";
+import { branches, history, offline, page, project, run } from "../../../integrations/sonarqube/fixtures/analysis.js";
 import { createRepositoryScanner, type ScanEvidence } from "../../repository-scanner/index.js";
 import { createTaskPlanner } from "../../task-planner/index.js";
-import { issue, repairExample } from "../../task-planner/tests/fixtures.js";
+import { issue } from "../../task-planner/tests/fixtures.js";
 import { createCodeRepairAgent } from "../../code-repair/index.js";
-import { sample, snapshot } from "../../code-repair/tests/fixtures.js";
+import { snapshot } from "../../code-repair/tests/fixtures.js";
 import { createQualityVerifier } from "../../quality-verifier/index.js";
 import { createMorningReportGenerator, type ReportChannels } from "../index.js";
 
@@ -47,8 +47,12 @@ export async function channels(input: WorkflowCheckpoint) {
 export async function offlineCheckpoint(): Promise<WorkflowCheckpoint> {
   const events: AgentExecutionEvent[] = [];
   const onEvent = (e: AgentExecutionEvent) => events.push(e);
-  const rows = [repairExample(), repairExample()];
-  rows[1].component = rows[1].component.replace("guide.md", "other.md");
+  const rows = [
+    { key: "offline-extra-semi", rule: "typescript:S1116", component: `${project}:src/value.ts`,
+      message: "Extra semicolon", severity: "MINOR", line: 1, creationDate: run.startedAt },
+    { key: "offline-comment-space", rule: "typescript:S1131", component: `${project}:src/other.ts`,
+      message: "Whitespace at end of line", severity: "MINOR", line: 1, creationDate: run.startedAt }
+  ];
   const transport = offline(branches, history, page(rows), branches, history);
   let evidence: ScanEvidence | undefined;
   const scan = await createRepositoryScanner({ ...transport, onEvent, onEvidence(value) { evidence = value; } })(
@@ -58,9 +62,11 @@ export async function offlineCheckpoint(): Promise<WorkflowCheckpoint> {
   const repairs: RepairResult[] = [];
   const verifications: VerificationResult[] = [];
   for (const original of planned) {
-    const guide = original.issue.filePath === "docs/guide.md";
-    let busy = guide;
-    const base = snapshot({ run: scan.run, task: original }, guide ? sample : "Already correct.\n");
+    const valueFile = original.issue.filePath === "src/value.ts";
+    let busy = valueFile;
+    // S1131 is plannable, but Agent 3 trims only terminated declarations, not comments.
+    const source = valueFile ? "const value: number = 1;;\n" : "// Keep this comment.  \n";
+    const base = snapshot({ run: scan.run, task: original }, source);
     const fix = createCodeRepairAgent({ onEvent, workspace: { ...base, async read(signal) {
       if (busy) {
         busy = false;
@@ -82,7 +88,7 @@ export async function offlineCheckpoint(): Promise<WorkflowCheckpoint> {
     }
     const candidate = result.outcome.change;
     const verify = createQualityVerifier({ workspace: { ...base, authorised: input }, candidate,
-      resolvePatch: fix.resolvePatch, tests: [file => file.text === "See the guide.\r\n"], onEvent });
+      resolvePatch: fix.resolvePatch, tests: [file => file.path === "src/value.ts" && file.text === "const value: number = 1;\n"], onEvent });
     const checked = await verify({ ...input, change: candidate });
     verifications.push(checked);
     tasks.push({ ...input.task, status: checked.outcome.status, updatedAt: checked.endedAt,
