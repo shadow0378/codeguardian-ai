@@ -57,6 +57,27 @@ test("mapping retains source identity, severity and dates and normalizes locatio
   }
 });
 
+test("source rule and issue key stay distinct without changing the shared RepositoryIssue", () => {
+  const original = mapFinding(smell, project, organization);
+  const withRule = mapFinding({ ...smell, rule: "typescript:S7773" }, project, organization);
+  assert.equal(original.rule, undefined);
+  assert.equal(withRule.rule, "typescript:S7773");
+  assert.equal(withRule.key, smell.key);
+  assert.deepEqual(withRule.issue, original.issue);
+  assert.equal(mapFinding({ ...smell, rule: null }, project, organization).rule, undefined);
+  for (const rule of ["", "  ", 42, { key: "typescript:S1116" }]) {
+    assert.throws(() => mapFinding({ ...smell, rule }, project, organization), { code: "INVALID_RESPONSE" });
+  }
+});
+
+test("two pages cannot silently disagree about the source rule for one issue", async () => {
+  const first = page([{ ...smell, rule: "typescript:S1116" }], 1, 2, 1);
+  for (const rule of ["typescript:S7773", undefined]) {
+    const second = page([{ ...smell, rule }], 2, 2, 1);
+    await assert.rejects(read(offline(branches, history, first, second)), { code: "INVALID_RESPONSE" });
+  }
+});
+
 test("does not fall back to main and discards results if a new analysis arrived mid-scan", async () => {
   const other = offline({ branches: [{ name: "main", type: "LONG" }] });
   await assert.rejects(read(other), { code: "BRANCH_NOT_FOUND" });

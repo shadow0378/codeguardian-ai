@@ -22,7 +22,8 @@ export function harness(issues: RepositoryIssue[], overrides: Partial<PlannerOpt
     findings: issues.map(issue => ({ issue, key: issue.issueId, severity: issue.severity }))
   };
   const plan = createTaskPlanner({
-    evidence, onEvent: event => events.push(event), onReport(report) { reports.push(report); }, ...overrides
+    evidence, trustedLegacyDiagnostics: true,
+    onEvent: event => events.push(event), onReport(report) { reports.push(report); }, ...overrides
   });
   return { events, reports, scan, evidence, plan };
 }

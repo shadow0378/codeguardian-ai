@@ -36,7 +36,7 @@ export const reasons = {
 
 export type DecisionCode = keyof typeof reasons;
 
-export function classify(issue: RepositoryIssue): Candidate | DecisionCode {
+export function classify(issue: RepositoryIssue, rule: string | undefined, trustedLegacyDiagnostics = false): Candidate | DecisionCode {
   try {
     checkPath(issue.filePath);
   } catch (error) {
@@ -50,10 +50,14 @@ export function classify(issue: RepositoryIssue): Candidate | DecisionCode {
   // Case aliases must share one reservation on Windows. Plain text has the smallest scope.
   const file = issue.filePath.toLowerCase();
   const scope = file.endsWith(".ts") ? 2 : file.endsWith(".md") ? 1 : 0;
-  const diagnostic = issue.description.trim().replace(/\.$/, "");
+  // Sonar rule IDs select candidates, never edits. Agent 3 must still match the precise AST site.
+  // Only the explicit legacy adapter may consider text, and never when a rule was supplied.
+  const diagnostic = rule === undefined && trustedLegacyDiagnostics ? issue.description.trim().replace(/\.$/, "") : "";
   const base = { issue, file, scope };
-  if (whitespace.has(diagnostic)) return { ...base, objective: "Trim trailing whitespace", risk: 0 };
-  if (scope === 2 && emptyStatement.has(diagnostic)) {
+  if ((scope === 2 && rule === "typescript:S1131") || whitespace.has(diagnostic)) {
+    return { ...base, objective: "Trim trailing whitespace", risk: 0 };
+  }
+  if (scope === 2 && (rule === "typescript:S1116" || emptyStatement.has(diagnostic))) {
     return { ...base, objective: "Remove redundant empty TypeScript statement", risk: 2 };
   }
   if (scope !== 2 && typo.has(diagnostic)) return { ...base, objective: "Fix documentation typo", risk: 1 };

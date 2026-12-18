@@ -21,7 +21,7 @@ test("neither original Sonar fixture is a supported repair", async () => {
 test("Agent 3's existing typo fixture passes through the real offline scanner and planner into a separately granted preview", async () => {
   const { scan, evidence } = await scanOffline([repairExample()]);
   const reports: PlanningReport[] = [];
-  const plan = createTaskPlanner({ evidence, onReport(report) { reports.push(report); } });
+  const plan = createTaskPlanner({ evidence, trustedLegacyDiagnostics: true, onReport(report) { reports.push(report); } });
   const tasks = await plan(scan);
   assert.equal(tasks.length, 1);
   const input: AgentInput<"code-repair"> = { run: reports[0].run, task: tasks[0] };
@@ -57,6 +57,44 @@ test("each other allowed objective reaches Agent 3's actual strategy, not just i
     assert.equal(outcome.status, "succeeded");
     assert.ok(repair.resolvePatch(outcome.change.patchRef)?.includes(expected));
   }
+});
+
+test("only exact TypeScript rules and scoped paths can select a repair regardless of message language", async () => {
+  const rows = [
+    { rule: "typescript:S1131", path: "a.ts", message: "Whitespace at end of line" },
+    { rule: "typescript:S1116", path: "b.ts", message: "Extra semicolon" },
+    { rule: "typescript:S7773", path: "c.ts", message: "Trim trailing whitespace" },
+    { rule: "javascript:S1116", path: "d.ts", message: "Remove this empty statement" },
+    { rule: "typescript:S1131", path: "a.md", message: "Trim trailing whitespace" },
+    { rule: undefined, path: "e.ts", message: "Trim trailing whitespace" },
+    { rule: "typescript:S1116", path: "secrets.ts", message: "Extra semicolon" }
+  ].map(({ path, rule, message }, i) => ({
+    ...smell, key: `offline-${i}`, rule, message, component: `${smell.project}:${path}`
+  }));
+  const { scan, evidence } = await scanOffline(rows);
+  const reports: PlanningReport[] = [];
+  const plan = createTaskPlanner({ evidence, onReport(report) { reports.push(report); } });
+  const tasks = await plan(scan);
+  assert.deepEqual(tasks.map(task => [task.issue.filePath, task.objective]), [
+    ["a.ts", "Trim trailing whitespace"], ["b.ts", "Remove redundant empty TypeScript statement"]
+  ]);
+  assert.equal(reports[0].decisions.filter(item => item.code === "UNSUPPORTED").length, 4);
+  assert.equal(reports[0].decisions.find(item => item.issue.filePath === "secrets.ts")?.code, "PROTECTED_PATH");
+  // Even trusted legacy input cannot override an explicit unsupported rule with familiar text.
+  const legacy = createTaskPlanner({ evidence, trustedLegacyDiagnostics: true, onReport() {} });
+  assert.deepEqual(await legacy({ run, issues: [scan.issues[2]] }), []);
+});
+
+test("a rule cannot bypass the revision, exact issue or unambiguous evidence checks", async () => {
+  const { scan, evidence } = await scanOffline([{ ...smell, rule: "typescript:S1116" }]);
+  assert.equal(evidence.verification, "verified");
+  const stale = createTaskPlanner({ evidence: { ...evidence, revision: "b".repeat(40) }, onReport() {} });
+  assert.deepEqual(await stale(scan), []);
+  const conflicting = { ...evidence.findings[0], rule: "typescript:S1131" };
+  const ambiguous = createTaskPlanner({ evidence: { ...evidence, findings: [...evidence.findings, conflicting] }, onReport() {} });
+  assert.deepEqual(await ambiguous(scan), []);
+  const plan = createTaskPlanner({ evidence, onReport() {} });
+  assert.deepEqual(await plan({ run, issues: [{ ...scan.issues[0], line: 10 }] }), []);
 });
 
 test("a short branch without a commit retains findings from the scanner's separate reporting channel", async () => {

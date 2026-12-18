@@ -39,6 +39,8 @@ export function timestamp(value: unknown): string {
 /** The source key and original severity stay available even when the shared format is narrower. */
 export interface SonarFinding {
   readonly key: string;
+  /** Rule repository and ID, distinct from the unique issue key. Not all findings have a rule. */
+  readonly rule?: string;
   readonly severity: string;
   readonly creationDate?: string;
   readonly updateDate?: string;
@@ -106,6 +108,7 @@ export function mapFinding(value: unknown, project: string, organization: string
   expectResponse(detectedAt);
   return {
     key, severity, creationDate, updateDate,
+    ...(raw.rule == null ? {} : { rule: text(raw.rule) }),
     issue: {
       issueId: issueId(project, key),
       description: text(raw.message),

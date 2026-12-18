@@ -145,7 +145,10 @@ async function readPages({ get, project, organization }: Connection, branch: str
     expectResponse(response.issues.length === Math.min(size, total - (page - 1) * size));
     for (const item of response.issues) {
       const finding = mapFinding(item, project, organization);
-      if (!findings.has(finding.key)) findings.set(finding.key, finding);
+      const previous = findings.get(finding.key);
+      // Do not let page order choose which rule authorizes a repair.
+      if (previous) expectResponse(previous.rule === finding.rule);
+      else findings.set(finding.key, finding);
     }
     if (page * size >= total) return [...findings.values()];
   }
