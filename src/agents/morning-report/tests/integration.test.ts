@@ -12,6 +12,11 @@ const workflow: AgentWorkflow = {
 test("real offline Scanner → Planner → Repair → Verifier checkpoint reaches Agent 5 via Omega", async () => {
   const input = await offlineCheckpoint();
   assert.equal(input.tasks.length, 2);
+  assert.deepEqual(Object.fromEntries(input.tasks.map(task => [task.issue.filePath, task.objective])), {
+    "src/value.ts": "Remove redundant empty TypeScript statement",
+    "src/other.ts": "Trim trailing whitespace"
+  });
+  assert.equal(input.verifications[0].checks.find(check => check.name === "typescript")?.status, "passed");
   const drafts: ReportChannels[] = [];
   const generate = createMorningReportGenerator({ onReport(value) { drafts.push(value); } });
   const runtime = new OmegaRuntime({ tools: morningReportRegistry(generate) });
@@ -28,10 +33,11 @@ test("real offline Scanner → Planner → Repair → Verifier checkpoint reache
   assert.equal(dashboard.metrics.taskRetries, 1);
   assert.equal(dashboard.recovery.recovered.length, 1);
   assert.equal(dashboard.report.verified[0].patchRef, input.verifications[0].patchRef);
-  assert.equal(dashboard.report.unresolved[0].issue.filePath, "docs/other.md");
+  assert.deepEqual(dashboard.report.verified[0].changedFiles, ["src/value.ts"]);
+  assert.equal(dashboard.report.unresolved[0].issue.filePath, "src/other.ts");
   assert.deepEqual(dashboard.activity.map(a => a.agent).sort(), ["code-repair", "quality-verifier", "repository-scanner", "task-planner"]);
   for (const body of [email.html, email.text]) {
-    for (const field of ["docs/guide.md", "docs/other.md", "WORKSPACE_BUSY", "NO_MATCH", "verified on attempt 2"]) {
+    for (const field of ["src/value.ts", "src/other.ts", "WORKSPACE_BUSY", "NO_MATCH", "verified on attempt 2"]) {
       assert.ok(body.includes(field), field);
     }
   }
