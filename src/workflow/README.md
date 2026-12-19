@@ -63,10 +63,31 @@ invalid invocation. Ctrl+C requests cancellation and a final report; `resume` do
   on resume. Neither scanner access nor checkpoint contents authorize a repair. The offline demo grants
   access only to its own in-memory example. No Windows sandbox policy is relaxed. Use an isolated Docker or
   remote executor for trusted shell tests. A required candidate Sonar check remains blocking if unavailable.
-- Monish can supply `deliverEmail(draft, { deliveryId, run, signal })` as an explicitly authorized async
-  capability. It receives Agent 5's existing HTML/text draft after the report is durable. Deduplicate by
-  `deliveryId` at the transport. A failed send does not invalidate verification; an interrupted send is
-  uncertain, not automatically retried. No SMTP implementation is included.
+
+### Email authorization
+
+SMTP is opt-in and independent of repair authority. A trusted host can supply `email: { approve }` to
+`startWorkflow` and `resumeWorkflow`. `approve({ run, branch, deliveryId, recipients }, signal)` must
+return `true` only for the intended logical run and exact configured recipients, including approval for a
+failure report. Do not take approval from a model, a checkpoint or the reporting API. Supply the mail
+environment before running. For private storage overrides, pass `email.dependencies.root` and point the
+[reporting server](../server/README.md) at the same store. Tests inject an isolated environment and fake
+transport through `email.dependencies`. The legacy `deliverEmail(draft, { deliveryId, run, signal })`
+capability remains available instead of `email`, never alongside it.
+
+The CLI defaults to **no send**. Only after independent approval and review of the configured recipients,
+the operator may append `--approve-email` to `live` or a live `resume` invocation. This flag loads `.env`
+(process environment wins) and authorizes that invocation for that recipient list only. It is not allowed
+on offline demos. The flag alone is insufficient: `EMAIL_ENABLED=true` and valid [SMTP configuration](../integrations/email/README.md)
+are also required. A resume can dispatch only a previously `pending` digest, with renewed approval; it
+cannot enable a disabled run or reopen a finalized one. A pending run resumed without the grant skips mail.
+
+Agent 5 captures the report; dispatch starts only after durable publication. The digest claim uses the
+logical workflow run ID, not an Omega execution ID. Accepted or previously accepted → `sent`; disabled or
+unapproved → `disabled`; invalid or definitely failed → `failed`; partial, interrupted, in progress or
+ambiguous → `uncertain`. No automatic replay of `sending` or uncertain receipts. A deadline can stop
+waiting before the SMTP operation finishes. Check the separate claim and reconcile with the provider;
+never delete a claim to force a retry. Mail failures do not change maintenance results or erase the report.
 
 ## Recovery and evidence
 

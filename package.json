@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "tsx quickstart.ts",
+    "server": "tsx src/server/main.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=2 \"src/**/*.test.ts\"",
     "test:email": "node --import tsx --test \"src/integrations/email/tests/*.test.ts\"",
