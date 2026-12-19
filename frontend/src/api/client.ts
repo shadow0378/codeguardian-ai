@@ -37,7 +37,13 @@ function query({ limit, cursor }: Page, anchor: z.ZodType<string>) {
   return params.size ? `?${params}` : ''
 }
 
-export function restSource(baseUrl: string = import.meta.env.VITE_API_BASE_URL) {
+// 5173 is the backend's approved browser origin. Only the alternate dev port
+// needs the local same-origin Vite bridge.
+function apiBase() {
+  if (import.meta.env.DEV && globalThis.location?.port === '5174') return '/api'
+  return import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:3001/api'
+}
+export function restSource(baseUrl: string = apiBase()) {
   const base = baseUrl.replace(/\/$/, '')
   async function get<T>(path: string, schema: z.ZodType<T>, signal: AbortSignal): Promise<T> {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(12000)])
@@ -51,6 +57,13 @@ export function restSource(baseUrl: string = import.meta.env.VITE_API_BASE_URL) 
         cache: 'no-store',
         signal: requestSignal,
       })
+      // A disconnected Vite upstream returns an empty 5xx, not an API error envelope.
+      if (
+        response.status >= 500 &&
+        !response.headers.get('content-type')?.includes('application/json')
+      ) {
+        throw new ApiError('OFFLINE')
+      }
       json = await response.json()
     } catch (error) {
       signal.throwIfAborted()

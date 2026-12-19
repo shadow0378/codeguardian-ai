@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import AxeBuilder from '@axe-core/playwright'
 import { current, fixtureSource } from '../src/test/contractFixture'
 
-for (const width of [375, 768, 1024, 1440]) {
+for (const width of [375, 768, 1024, 1366, 1440, 1920]) {
   test(`dashboard journey at ${width}px`, async ({ page }) => {
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -13,6 +13,8 @@ for (const width of [375, 768, 1024, 1440]) {
     await page.getByRole('link', { name: 'Critical 1' }).click()
     await expect(page.getByLabel('Severity')).toHaveValue('critical')
     await expect(page.getByRole('article')).toHaveCount(1)
+    await expect(page.getByLabel('Historical run')).toHaveValue(current.workflowRunId)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     if (width === 1440)
       expect(
         (
@@ -32,6 +34,35 @@ for (const width of [375, 768, 1024, 1440]) {
       await page.getByRole('navigation').getByRole('link', { name, exact: true }).click()
       await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
       await expect(page.getByText('binary-bandits/example-service')).toBeVisible()
+      await expect(page.getByLabel('Historical run')).toHaveValue(current.workflowRunId)
+      if (name === 'Overview') {
+        await expect(page.getByRole('link', { name: 'Critical 1' })).toBeVisible()
+        await expect(page.locator('.donut svg').first()).toBeVisible()
+        await expect(page.locator('.duration')).toHaveCount(5)
+      }
+      if (name === 'Agent Activity') {
+        await page.getByRole('link', { name: /Agent 03/ }).click()
+        await expect(page.locator('#repair')).toHaveAttribute('open', '')
+      }
+      const collisions = await page
+        .locator('.cards, .split, .flow, .severity, .tools')
+        .evaluateAll((groups) =>
+          groups.some((group) => {
+            const boxes = Array.from(group.children)
+              .map((el) => el.getBoundingClientRect())
+              .filter((rect) => rect.width > 0)
+            return boxes.some((a, i) =>
+              boxes
+                .slice(i + 1)
+                .some(
+                  (b) =>
+                    Math.min(a.right, b.right) > Math.max(a.left, b.left) + 1 &&
+                    Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top) + 1,
+                ),
+            )
+          }),
+        )
+      expect(collisions, name).toBe(false)
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name).toBe(
         true,
       )
@@ -55,6 +86,7 @@ for (const width of [375, 768, 1024, 1440]) {
     await expect(page.getByText('No task-linked findings recorded')).toBeVisible()
     await page.getByRole('button', { name: 'Refresh' }).click()
     await expect(page.getByLabel('Historical run')).toHaveValue('demo-0613')
+    await expect(page.getByText(/Workflow failed/)).toBeVisible()
     expect(errors).toEqual([])
   })
 }
@@ -115,7 +147,7 @@ test('contract fixture: retry, empty history, partial report and pinned run acro
   await expect(page.getByText('No workflow runs yet')).toBeVisible()
   scenario = 'ready'
   await page.getByRole('button', { name: 'Refresh' }).click()
-  await expect(page.getByText('Offline workflow · Demonstration data')).toBeVisible()
+  await expect(page.getByText(/Persisted offline workflow/)).toBeVisible()
   await page.getByRole('link', { name: 'Morning Report' }).click()
   await expect(page.getByText(/No report has been recorded/)).toBeVisible()
   await page.getByRole('link', { name: 'Email Status' }).click()
@@ -124,6 +156,12 @@ test('contract fixture: retry, empty history, partial report and pinned run acro
   await expect(page).toHaveURL(new RegExp('run=' + id))
   expect(latest).toBe(1)
   expect(seen.size).toBe(10)
+  await page.getByRole('link', { name: 'Explore preview' }).click()
+  await expect(page.getByText(/Demonstration data · Synthetic runs only/)).toBeVisible()
+  await expect(page.getByText('Accepted', { exact: true })).toBeVisible()
+  await page.getByRole('link', { name: /Exit demo/ }).click()
+  await expect(page.getByText(/Persisted offline workflow/)).toBeVisible()
+  await expect(page.getByText('Uncertain', { exact: true })).toBeVisible()
 })
 
 test('mobile navigation returns focus on Escape', async ({ page }) => {

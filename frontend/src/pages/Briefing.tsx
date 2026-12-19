@@ -1,7 +1,8 @@
 import { CheckCircle2, FileText, History, ListChecks, Mail, Milestone, RotateCcw } from 'lucide-react'
 import { agentStage, agents, type Attempt, type Run } from '../api/model'
 import { date, label, metrics, sameAttempt } from '../data/metrics'
-import { Badge, DataList, Empty, Jump, Panel, Value, WorkSummary } from '../components/ui'
+import { Badge, DataList, Empty, Jump, Panel, Value, WorkSummary, ProblemNote } from '../components/ui'
+import { Events } from '../components/Events'
 
 export function Recovery({ run }: { run: Run }) {
   const snapshot = run.recovery
@@ -41,7 +42,7 @@ export function Recovery({ run }: { run: Run }) {
                     </p>
                   </>
                 ) : (
-                  <p>Not recorded</p>
+                  <p>{run.events ? 'Not recorded' : 'Events unavailable'}</p>
                 )}
               </div>
             ))}
@@ -85,6 +86,12 @@ export function Recovery({ run }: { run: Run }) {
               ['Next recorded step', nextStep ? agents[agentStage(nextStep.agent)] : 'None recorded'],
             ]}
           />
+          {run.endedAt === null && (
+            <p className="muted mt-4">
+              Unfinished snapshot. A saved status cannot confirm whether execution is active or
+              interrupted.
+            </p>
+          )}
           {nextStep && 'taskId' in nextStep && (
             <p className="mt-3">
               <code>{nextStep.taskId}</code> · Attempt {nextStep.retryCount + 1}
@@ -101,6 +108,7 @@ export function Recovery({ run }: { run: Run }) {
               ['Waiting → running', <Value n={recovery?.resumptions.length} />],
             ]}
           />
+          {!recovery && <p className="muted mt-4">Agent 5 has not published recovery outcomes.</p>}
           {recovery?.recovered.map((item) => (
             <p className="mt-4 muted" key={item.taskId}>
               <code>{item.taskId}</code> · Failed attempt {item.failedAttempt + 1} → verified attempt{' '}
@@ -115,6 +123,20 @@ export function Recovery({ run }: { run: Run }) {
           ))}
         </Panel>
       </div>
+      <Panel title="Completed steps and retries" action={<Jump to="/timeline">All events →</Jump>}>
+        <p className="muted mb-4">
+          Successful agent events and retry signals, not a count of unique tasks. Attempts use the same
+          logical run ID.
+        </p>
+        <Events
+          events={run.events?.filter(
+            (event) =>
+              event.status === 'succeeded' ||
+              event.status === 'retrying' ||
+              ('retryCount' in event.step && event.step.retryCount > 0),
+          )}
+        />
+      </Panel>
     </>
   )
 }
@@ -133,7 +155,7 @@ function TaskList({ run, items }: { run: Run; items?: Attempt[] }) {
           <p>
             <code>{item.taskId}</code> · Attempt {item.retryCount + 1}
           </p>
-          {task?.error && <code>{task.error.code}</code>}
+          {task?.error && <ProblemNote code={task.error.code} />}
         </div>
         <span>
           Task <Badge status={task?.status} />
@@ -169,9 +191,7 @@ export function MorningReport({ run }: { run: Run }) {
           {report.metrics.unplanned}
         </p>
         {report.errors.map((problem, i) => (
-          <code className="mr-3" key={i}>
-            {problem.code}
-          </code>
+          <ProblemNote key={i} code={problem.code} />
         ))}
       </div>
       <Panel title="Recommended actions" icon={ListChecks}>
@@ -207,6 +227,22 @@ export function MorningReport({ run }: { run: Run }) {
     </article>
   )
 }
+const receipts = {
+  disabled: 'Delivery was disabled or skipped.',
+  pending: 'Dispatch is pending.',
+  sending: 'Dispatch has started. Acceptance is not yet confirmed.',
+  sent: 'The workflow callback resolved. This is not an inbox confirmation.',
+  failed: 'The workflow callback failed.',
+  uncertain: 'The workflow handoff is uncertain.',
+}
+const acceptance = {
+  not_found: 'No digest claim was found.',
+  in_progress: 'A digest claim is in progress.',
+  accepted: 'SMTP accepted the submission for all recipients.',
+  partial: 'SMTP accepted only some recipients.',
+  failed: 'The digest record reports a submission failure.',
+  uncertain: 'SMTP acceptance is uncertain.',
+}
 export function EmailStatus({ run }: { run: Run }) {
   const digest = run.email?.digest
   const delivery = run.email?.delivery ?? run.delivery
@@ -220,13 +256,7 @@ export function EmailStatus({ run }: { run: Run }) {
               ['Report generated', date(run.report?.generatedAt)],
             ]}
           />
-          <p className="muted mt-6">
-            {delivery === 'sent'
-              ? 'Sent means the workflow callback resolved, not that a message reached an inbox.'
-              : delivery === 'uncertain'
-                ? 'The workflow handoff is uncertain.'
-                : 'This receipt is separate from the SMTP record.'}
-          </p>
+          <p className="muted mt-6">{receipts[delivery]}</p>
         </Panel>
         <Panel title="SMTP acceptance" icon={CheckCircle2}>
           {digest ? (
@@ -243,14 +273,7 @@ export function EmailStatus({ run }: { run: Run }) {
         </Panel>
       </div>
       <div className="panel muted">
-        {digest?.status === 'uncertain'
-          ? 'SMTP acceptance is uncertain. '
-          : digest?.status === 'partial'
-            ? 'Only some recipients were accepted. '
-            : digest?.status === 'not_found'
-              ? 'No digest claim was found. '
-              : ''}
-        SMTP acceptance does not confirm inbox delivery.
+        {digest && acceptance[digest.status]} SMTP acceptance does not confirm inbox delivery.
       </div>
     </>
   )

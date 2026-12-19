@@ -61,8 +61,14 @@ export const healthSchema = z.object({ status: z.literal('ok'), checkedAt: utc }
 const totals = z.object({ findings: count, tasks: count, verified: count, unresolved: count })
 const identity = z.object({ workflowRunId: runId })
 const summarySchema = identity.extend({
-  repository: z.string(),
-  branch: z.string(),
+  repository: z
+    .string()
+    .max(256)
+    .regex(/^[\w.-]+(?:\/[\w.-]+)?$/),
+  branch: z
+    .string()
+    .max(256)
+    .regex(/^[\w.-]+(?:\/[\w.-]+)*$/),
   mode: z.enum(['offline', 'live']),
   status: z.enum(['running', 'succeeded', 'partial', 'failed', 'cancelled']),
   stage: z.enum([...stages, 'done']),
@@ -132,11 +138,27 @@ const task = attempt
     issue: z.object({
       issueId: uuid,
       severity: z.enum(severities),
-      filePath: z.string().nullable(),
+      filePath: z
+        .string()
+        .max(512)
+        .refine(
+          (path) =>
+            !/[\\:\p{Cc}]/u.test(path) &&
+            path.split('/').every((part) => part && part !== '.' && part !== '..'),
+        )
+        .nullable()
+        .catch(null),
       line: count.positive().nullable(),
       detectedAt: utc,
     }),
-    objective: z.string().nullable(),
+    objective: z
+      .enum([
+        'Trim trailing whitespace',
+        'Remove redundant empty TypeScript statement',
+        'Fix documentation typo',
+      ])
+      .nullable()
+      .catch(null),
     status,
     maxRetries: count,
     createdAt: utc,

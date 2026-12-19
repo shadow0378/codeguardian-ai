@@ -179,6 +179,7 @@ summary strong {
   align-items: center;
 }
 .flow li {
+  min-width: 0;
   flex: 1;
   align-self: stretch;
 }
@@ -194,6 +195,14 @@ summary strong {
   border: 1px solid #30486b;
   border-radius: 10px;
 }
+.stack > .notice {
+  margin-bottom: 0;
+}
+.record code,
+.row code {
+  overflow-wrap: anywhere;
+}
+.flow a:focus-visible,
 .flow a:hover {
   border-color: var(--color-accent);
 }

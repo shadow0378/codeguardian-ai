@@ -50,8 +50,7 @@ const tasks: Task[] = (['critical', 'high', 'high', 'medium', 'medium', 'low'] a
     status: i === 5 ? 'waiting' : i === 4 ? 'failed' : 'succeeded',
     createdAt: at(81),
     updatedAt: at(470),
-    error:
-      i >= 4 ? { code: i === 5 ? 'AUTHORIZATION_REQUIRED' : 'CHECK_FAILED', retryable: false } : null,
+    error: i >= 4 ? { code: i === 5 ? 'AUTHORIZATION_REQUIRED' : 'REGRESSION', retryable: false } : null,
     repairStatus: i === 5 ? null : 'succeeded',
     verification:
       i === 5
@@ -146,8 +145,8 @@ export function example(workflowRunId: string): Run {
             elapsedToCheckpointMs: 471000,
           },
           errors: [
-            { code: 'CHECK_FAILED', retryable: true },
-            { code: 'CHECK_FAILED', retryable: false },
+            { code: 'REGRESSION', retryable: true },
+            { code: 'REGRESSION', retryable: false },
             { code: 'AUTHORIZATION_REQUIRED', retryable: false },
           ],
           verified: tasks.slice(0, 4).map(attempt),

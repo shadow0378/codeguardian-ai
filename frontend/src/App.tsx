@@ -1,6 +1,6 @@
-import { useEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useRef } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
-import { motion } from 'framer-motion'
+import { LazyMotion, m } from 'framer-motion'
 import {
   Activity,
   Bot,
@@ -24,9 +24,13 @@ import { ApiError, type RunSource } from './api/client'
 import { useRuns, useSelection } from './data/useRuns'
 import { date } from './data/metrics'
 import { Badge } from './components/ui'
-import { Overview } from './pages/Overview'
 import { AgentActivity, Findings, Repairs, Timeline } from './pages/Investigation'
 import { Recovery, MorningReport, EmailStatus } from './pages/Briefing'
+
+// Keep Recharts out of empty history, connection errors, and non-overview deep links.
+const Overview = lazy(async () => ({ default: (await import('./pages/Overview')).Overview }))
+
+const loadAnimation = () => import('./animation').then((module) => module.default)
 
 const pages = [
   ['/', 'Overview', LayoutDashboard, Overview],
@@ -147,7 +151,7 @@ export function App({ source }: { source?: RunSource }) {
                   )}
                   {history.map((item) => (
                     <option key={item.workflowRunId} value={item.workflowRunId}>
-                      {date(item.startedAt)} · {item.workflowRunId} · {item.mode}
+                      {item.workflowRunId} · {date(item.startedAt)} · {item.mode}
                     </option>
                   ))}
                 </select>
@@ -164,11 +168,13 @@ export function App({ source }: { source?: RunSource }) {
           {demo && (
             <div className="notice">
               Demonstration data · Synthetic runs only{' '}
-              <Link to={link(pathname, '', false)}>Exit demo</Link>
+              <Link to={link(pathname, '', false)}>Exit demo · Return to API</Link>
             </div>
           )}
           {!demo && run?.mode === 'offline' && (
-            <div className="notice">Offline workflow · Demonstration data</div>
+            <div className="notice">
+              Persisted offline workflow · Synthetic repository, recorded execution
+            </div>
           )}
           <div aria-live="polite" className="sr-only">
             {refreshing ? 'Refreshing' : error ? errorTitle : run ? 'Run loaded' : 'No runs'}
@@ -193,45 +199,78 @@ export function App({ source }: { source?: RunSource }) {
               <div />
             </div>
           ) : run ? (
-            <motion.div
-              key={`${pathname}-${demo}-${id}`}
-              initial={{ y: 5 }}
-              animate={{ y: 0 }}
-              transition={{ duration: 0.18 }}
-              className="stack"
-            >
-              <div className="context">
-                <div className="flex flex-wrap items-center gap-3">
-                  <strong>{run.repository ?? 'Repository unavailable'}</strong>
+            <LazyMotion features={loadAnimation} strict>
+              <m.div
+                key={`${pathname}-${demo}-${id}`}
+                initial={{ y: 5 }}
+                animate={{ y: 0 }}
+                transition={{ duration: 0.18 }}
+                className="stack"
+              >
+                <div className="context">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <strong>{run.repository ?? 'Repository unavailable'}</strong>
+                    <span>
+                      <GitBranch size={15} />
+                      {run.branch ?? 'Branch unavailable'}
+                    </span>
+                    <code title={run.baseCommit}>{run.baseCommit.slice(0, 9)}</code>
+                    {run.mode === 'live' && <span className="cyan">Live workflow</span>}
+                  </div>
+                  <Badge status={run.status} />
+                </div>
+                {run.endedAt === null && (
+                  <div className="notice">
+                    Unfinished run · Saved status does not confirm that the worker is still active.{' '}
+                    {pathname !== '/recovery' && <Link to={link('/recovery')}>Inspect checkpoint</Link>}
+                  </div>
+                )}
+                {run.status === 'partial' && (
+                  <div className="notice">
+                    Partial run · Some work was excluded or remains unresolved.{' '}
+                    {pathname !== '/report' && <Link to={link('/report')}>Review report</Link>}
+                  </div>
+                )}
+                {run.status === 'cancelled' && (
+                  <div className="notice">Workflow cancelled · Only recorded results are shown.</div>
+                )}
+                {run.status === 'failed' && (
+                  <div className="notice failure">
+                    Workflow failed · Review the recorded events for the last completed step.
+                    {pathname !== '/timeline' && <Link to={link('/timeline')}>Execution timeline</Link>}
+                  </div>
+                )}
+                <Suspense
+                  fallback={
+                    <div role="status" className="panel muted">
+                      Loading {title}…
+                    </div>
+                  }
+                >
+                  <Page run={run} />
+                </Suspense>
+                <footer>
                   <span>
-                    <GitBranch size={15} />
-                    {run.branch ?? 'Branch unavailable'}
+                    Run · <code>{id}</code>
                   </span>
-                  <code>{run.baseCommit.slice(0, 9)}</code>
-                  {run.mode === 'live' && <span className="cyan">Live workflow</span>}
-                </div>
-                <Badge status={run.status} />
-              </div>
-              {run.status === 'failed' && (
-                <div className="notice failure">
-                  Workflow failed · Review the recorded events for the last completed step.
-                  <Link to={link('/timeline')}>Execution timeline</Link>
-                </div>
-              )}
-              <Page run={run} />
-              <footer>
-                <span>
-                  Run · <code>{id}</code>
-                </span>
-                {checkedAt && <span>API health checked {date(checkedAt)}</span>}
-                <span>Refreshed {date(updatedAt)}</span>
-              </footer>
-            </motion.div>
+                  {import.meta.env.DEV && !demo && (
+                    <Link className="jump" to={link(pathname, '', true)}>
+                      Explore preview
+                    </Link>
+                  )}
+                  {checkedAt && <span>API health checked {date(checkedAt)}</span>}
+                  <span>Refreshed {date(updatedAt)}</span>
+                </footer>
+              </m.div>
+            </LazyMotion>
           ) : (
             <section className="panel blank">
               {error ? <Unplug size={36} /> : <CalendarClock size={36} />}
               <h2>{error ? errorTitle : 'No workflow runs yet'}</h2>
               <p>{error ? description : 'Refresh after the first run is recorded.'}</p>
+              {!error && checkedAt && (
+                <span className="green">Reporting API connected · {date(checkedAt)}</span>
+              )}
               {selected && (
                 <Link className="jump" to={link(pathname, '')}>
                   Return to latest run

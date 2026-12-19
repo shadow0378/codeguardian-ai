@@ -28,11 +28,14 @@ function style(status?: string): [string, LucideIcon] {
       return ['red', CircleX]
     case 'high':
     case 'partial':
+    case 'unresolved':
     case 'waiting':
     case 'uncertain':
     case 'retrying':
     case 'interrupted':
       return ['amber', TriangleAlert]
+    case 'proposed':
+    case 'pending':
     case 'running':
     case 'in_progress':
     case 'sending':
@@ -42,6 +45,23 @@ function style(status?: string): [string, LucideIcon] {
     default:
       return ['muted', CircleDashed]
   }
+}
+const problemNotes = new Map([
+  ['UNSUPPORTED_TASK', 'This task is outside the supported repair scope.'],
+  ['UNSUPPORTED_FILE', 'This file type does not support automated repair.'],
+  ['AUTHORIZATION_REQUIRED', 'Waiting for a workspace grant and trusted checks.'],
+  ['MISSING_PATCH', 'The required patch is missing.'],
+  ['INVALID_ARTIFACT', 'The recorded repair artifact could not be validated.'],
+  ['MISSING_EVIDENCE', 'Required workflow evidence is missing.'],
+  ['EVIDENCE_MISMATCH', 'Recorded verification evidence does not match the attempt.'],
+  ['CHECK_UNAVAILABLE', 'A required verification check is unavailable.'],
+])
+export function ProblemNote({ code }: { code: string }) {
+  return (
+    <p className="muted">
+      <code>{code}</code> {problemNotes.get(code)}
+    </p>
+  )
 }
 export function Panel({
   title,

@@ -2,7 +2,7 @@ import { useSearchParams } from 'react-router-dom'
 import { ArrowDown, ArrowRight, CircleDot, FileCode2, Repeat2, Wrench } from 'lucide-react'
 import { agents, agentStage, severities, stages, type Run } from '../api/model'
 import { date, findings, label, metrics, sameAttempt, stageStats } from '../data/metrics'
-import { Badge, Empty, Panel, Value, WorkSummary } from '../components/ui'
+import { Badge, Empty, Panel, Value, WorkSummary, ProblemNote } from '../components/ui'
 import { Events } from '../components/Events'
 
 function useFilters() {
@@ -137,11 +137,14 @@ export function Findings({ run }: { run: Run }) {
                 </code>
                 {i.detectedAt && <small className="muted">{date(i.detectedAt)}</small>}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {task ? (
                   <>
                     <code>{task.taskId}</code>
                     <Badge status={task.status} />
+                    {run.report?.unresolved.some((item) => sameAttempt(item, task)) && (
+                      <Badge status="unresolved" />
+                    )}
                   </>
                 ) : (
                   <span className="muted">{run.tasks ? 'No task planned' : 'Task unavailable'}</span>
@@ -177,6 +180,9 @@ export function Repairs({ run }: { run: Run }) {
               </h3>
               <div className="mt-4 grid gap-2">
                 <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    Task <Badge status={task.status} />
+                  </span>
                   <strong>Attempt {task.retryCount + 1}</strong> · Retries {task.retryCount}/
                   {task.maxRetries}
                   <Badge
@@ -198,7 +204,7 @@ export function Repairs({ run }: { run: Run }) {
                   <FileCode2 size={15} />
                   <code>{task.issue.filePath ?? 'Location unavailable'}</code>
                 </p>
-                {task.error && <code>{task.error.code}</code>}
+                {task.error && <ProblemNote code={task.error.code} />}
                 {check ? (
                   <details>
                     <summary>Verification checks · {label(check.status)}</summary>

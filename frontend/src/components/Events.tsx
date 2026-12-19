@@ -1,6 +1,6 @@
 import { agentStage, agents, type Event } from '../api/model'
 import { date } from '../data/metrics'
-import { Badge, Empty } from './ui'
+import { Badge, Empty, ProblemNote } from './ui'
 
 export function Events({ events, compact = false }: { events?: Event[]; compact?: boolean }) {
   if (!events?.length)
@@ -19,7 +19,7 @@ export function Events({ events, compact = false }: { events?: Event[]; compact?
                 <code>{step.taskId}</code> · Attempt {step.retryCount + 1}
               </div>
             )}
-            {!compact && error && <code>{error.code}</code>}
+            {!compact && error && <ProblemNote code={error.code} />}
           </div>
           <Badge status={status} />
         </li>

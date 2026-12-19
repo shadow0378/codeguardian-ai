@@ -107,6 +107,34 @@ describe('synthetic reporting contract', () => {
     server.use(http.get(`${url}/runs/${id}`, () => HttpResponse.json(body)))
     await expect(api.run(id, signal)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
   })
+  it('treats a disconnected proxy as unavailable without exposing its response', async () => {
+    server.use(
+      http.get(`${url}/health`, () => HttpResponse.text('internal diagnostic', { status: 500 })),
+    )
+    await expect(api.health(signal)).rejects.toMatchObject({ code: 'OFFLINE' })
+  })
+  it('withholds private paths, unrecognized objectives and extra fields', async () => {
+    const task = (await fixture.tasks(id, signal)).tasks[0]
+    server.use(
+      http.get(`${url}/runs/${id}/tasks`, () =>
+        HttpResponse.json({
+          workflowRunId: id,
+          tasks: [
+            {
+              ...task,
+              issue: { ...task.issue, filePath: 'C:\\private\\workspace.ts' },
+              objective: 'private diagnostic',
+              artifact: 'private',
+            },
+          ],
+        }),
+      ),
+    )
+    const { tasks } = await api.tasks(id, signal)
+    expect(tasks[0].issue.filePath).toBeNull()
+    expect(tasks[0].objective).toBeNull()
+    expect(tasks[0]).not.toHaveProperty('artifact')
+  })
   it('keeps unavailable digest attempts distinct from a recorded zero', async () => {
     for (const digest of [
       { status: 'not_found', attempts: null, updatedAt: null },
