@@ -33,7 +33,7 @@ function initialize(target: Target, options: WorkflowOptions, workflowRunId: str
   const run = { workflowId: graph.id, workflowRunId, traceId: randomBytes(16).toString("hex"), repository, baseCommit, startedAt };
   return {
     version: 1, mode: options.mode, branch, stage: "scan", cursor: 0, status: "running",
-    delivery: options.deliverEmail ? "pending" : "disabled", logs: [], artifacts: [], exclusions: [],
+    delivery: options.deliverEmail || options.email ? "pending" : "disabled", logs: [], artifacts: [], exclusions: [],
     checkpoint: { id: randomUUID(), createdAt: startedAt, phase: "after_superstep", run,
       nextStep: { agent: agents.scan }, issues: [], tasks: [], repairs: [], verifications: [], events: [] }
   };
@@ -123,6 +123,7 @@ async function drive(state: RunState, options: WorkflowOptions, dir: string) {
 }
 
 async function execute(options: WorkflowOptions, id: string, target?: Target) {
+  if (options.email && options.deliverEmail) throw new Error("Select only one email delivery capability.");
   const timeout = options.stageTimeoutMs ?? 60_000;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 60_000) throw new Error("Invalid stage timeout.");
   if ((options.mode !== "offline" && options.mode !== "live") || (options.mode === "offline") !== !!options.transport) {

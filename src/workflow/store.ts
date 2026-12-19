@@ -8,7 +8,7 @@ import { readCheckpoint } from "../agents/morning-report/checkpoint.js";
 import { agents, type RunState } from "./types.js";
 
 export function privateText(text: string) {
-  const credentials = [process.env.SONAR_TOKEN, process.env.OMEGA_MODEL_API_KEY];
+  const credentials = [process.env.SONAR_TOKEN, process.env.OMEGA_MODEL_API_KEY, process.env.SMTP_PASSWORD];
   return /-----BEGIN |(?:password|secret|token|api[_-]?key|authorization)\s*[:=]|\bBearer\s|:\/\/[^\s/]+@|\b(?:gh[pousr]_|github_pat_|squ_|sqp_|sqa_|sk-)[\w-]+/i.test(text)
     || credentials.some(secret => secret && secret.length >= 8 && text.includes(secret));
 }
@@ -43,10 +43,12 @@ export async function readPrivate(path: string) {
   return readFile(path, "utf8");
 }
 
+export function isRunId(id: string): boolean {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9_-]{0,79}$/.test(id) && !/^(con|nul|prn|aux|com\d|lpt\d)$/.test(id);
+}
+
 async function directory(root: string | undefined, id: string, create: boolean) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(id) || /^(con|nul|prn|aux|com\d|lpt\d)$/.test(id)) {
-    throw new Error("Invalid workflow run ID.");
-  }
+  if (!isRunId(id)) throw new Error("Invalid workflow run ID.");
   const parent = resolve(root ?? "runs");
   const dir = join(parent, id);
   if (create) await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -103,13 +105,25 @@ export async function writeViews(dir: string, state: RunState) {
   }
 }
 
+const invalidCheckpoint = "Missing, incompatible or corrupt workflow checkpoint. No work was restarted.";
+
 export async function load(dir: string, id: string): Promise<RunState> {
+  let raw: string;
   try {
-    const raw = await readPrivate(join(dir, "checkpoint.json"));
+    raw = await readPrivate(join(dir, "checkpoint.json"));
+  } catch {
+    throw new Error(invalidCheckpoint);
+  }
+  return parseStoredRun(raw, id).state;
+}
+
+/** Validate a single publication, independent of the caller's filesystem access policy. */
+export function parseStoredRun(raw: string, id: string) {
+  try {
     const { state, digest }: { state: RunState; digest: string } = JSON.parse(raw);
     if (digest !== sha256(JSON.stringify(state)) || state.version !== 1 || privateText(raw)) throw new Error();
     const { checkpoint: cp, omega, cursor, stage, receipt } = state;
-    readCheckpoint(cp);
+    const records = readCheckpoint(cp);
     if (cp.run.workflowRunId !== id || !/^[a-f0-9]{32}$/.test(cp.run.traceId) ||
         !["live", "offline"].includes(state.mode) || !Number.isInteger(cursor) || cursor < 0 || cursor > cp.tasks.length ||
         (stage === "done") !== !!state.channels || !["running", "succeeded", "partial", "failed", "cancelled"].includes(state.status) ||
@@ -127,9 +141,9 @@ export async function load(dir: string, id: string): Promise<RunState> {
         throw new Error();
       }
     } else if (next !== "scan") throw new Error();
-    return state;
+    return { state, records };
   } catch {
-    throw new Error("Missing, incompatible or corrupt workflow checkpoint. No work was restarted.");
+    throw new Error(invalidCheckpoint);
   }
 }
 
