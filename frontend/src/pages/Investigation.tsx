@@ -1,3 +1,4 @@
+import { useState, useTransition } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { ArrowDown, ArrowRight, CircleDot, FileCode2, Repeat2, Wrench } from 'lucide-react'
 import { agents, agentStage, severities, stages, type Run } from '../api/model'
@@ -7,14 +8,20 @@ import { Events } from '../components/Events'
 
 function useFilters() {
   const [query, setQuery] = useSearchParams()
+  const [draft, setDraft] = useState(query)
+  const [pending, startNavigation] = useTransition()
+  // Control the fields immediately while the router catches up. Once it commits,
+  // read the URL again so deep links and Back/Forward remain authoritative.
+  const filters = pending ? draft : query
   function field(key: string) {
     return {
-      value: query.get(key) ?? '',
+      value: filters.get(key) ?? '',
       onChange: (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
-        const next = new URLSearchParams(query)
+        const next = new URLSearchParams(filters)
         if (e.target.value) next.set(key, e.target.value)
         else next.delete(key)
-        setQuery(next, { replace: true })
+        setDraft(next)
+        startNavigation(() => setQuery(next, { replace: true }))
       },
     }
   }

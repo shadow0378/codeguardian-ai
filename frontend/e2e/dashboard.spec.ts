@@ -164,6 +164,84 @@ test('contract fixture: retry, empty history, partial report and pinned run acro
   await expect(page.getByText('Uncertain', { exact: true })).toBeVisible()
 })
 
+test('rapid Findings edits preserve the search, severity, sort and selected run', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 900 })
+  const run = current.workflowRunId
+  await page.goto(`/findings?demo=1&run=${run}&severity=critical`)
+  const severity = page.getByLabel('Severity')
+  const sort = page.getByLabel('Sort findings')
+  const search = page.getByLabel('Search findings')
+  const rows = page.getByRole('article')
+  await expect(rows).toContainText('src/session.ts')
+  await severity.selectOption('low')
+  await sort.selectOption('time')
+  await search.pressSequentially('worker.ts')
+
+  async function expectFilters() {
+    await expect(search).toHaveValue('worker.ts')
+    await expect(severity).toHaveValue('low')
+    await expect(sort).toHaveValue('time')
+    await expect(page.getByLabel('Historical run')).toHaveValue(run)
+    await expect(page).toHaveURL(
+      ({ searchParams: p }) =>
+        p.get('run') === run &&
+        p.get('demo') === '1' &&
+        p.get('q') === 'worker.ts' &&
+        p.get('severity') === 'low' &&
+        p.get('sort') === 'time',
+    )
+    await expect(rows).toHaveCount(1)
+    await expect(rows).toContainText('src/worker.ts')
+  }
+  await expectFilters()
+  await page.reload()
+  await expectFilters()
+  await search.clear()
+  await severity.selectOption('')
+  await expect(rows).toHaveCount(6)
+  await expect(page).toHaveURL(
+    ({ searchParams: p }) =>
+      !p.has('q') && !p.has('severity') && p.get('sort') === 'time' && p.get('run') === run,
+  )
+})
+
+test('rapid Timeline edits keep matching events and survive Back and Forward', async ({ page }) => {
+  const run = current.workflowRunId
+  const { tasks } = await fixtureSource().tasks(run, new AbortController().signal)
+  const id = tasks[0].taskId
+  await page.goto(`/timeline?demo=1&run=${run}`)
+  const search = page.getByLabel('Task ID', { exact: true })
+  const events = page.locator('.event')
+  await search.pressSequentially(id)
+  await page.getByLabel('Stage', { exact: true }).selectOption('verify')
+  await page.getByLabel('Status', { exact: true }).selectOption('succeeded')
+
+  async function expectFilters() {
+    await expect(search).toHaveValue(id)
+    await expect(page.getByLabel('Historical run')).toHaveValue(run)
+    await expect(page).toHaveURL(
+      ({ searchParams: p }) =>
+        p.get('run') === run &&
+        p.get('demo') === '1' &&
+        p.get('task') === id &&
+        p.get('stage') === 'verify' &&
+        p.get('status') === 'succeeded',
+    )
+    await expect(events).toHaveCount(1)
+    await expect(events.locator('code')).toHaveText(id)
+    await expect(events).toContainText('Quality Verifier')
+    await expect(events).toContainText('Succeeded')
+  }
+  await expectFilters()
+  await page.getByRole('navigation').getByRole('link', { name: 'Findings' }).click()
+  await expect(page.locator('h1')).toHaveText('Findings')
+  await page.goBack()
+  await expectFilters()
+  await page.goForward()
+  await expect(page.locator('h1')).toHaveText('Findings')
+  await expect(page.getByLabel('Historical run')).toHaveValue(run)
+})
+
 test('mobile navigation returns focus on Escape', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/?demo=1')
