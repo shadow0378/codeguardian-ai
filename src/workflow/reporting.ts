@@ -1,6 +1,7 @@
 import type { AgentExecutionEvent } from "../types.js";
 import { createMorningReportGenerator } from "../agents/morning-report/index.js";
 import { save } from "./store.js";
+import { dispatchDigest } from "./email.js";
 import { bounded, deadline } from "./limits.js";
 import { log, type RunState, type WorkflowOptions } from "./types.js";
 
@@ -30,23 +31,29 @@ export async function deliver(dir: string, state: RunState, options: WorkflowOpt
     return;
   }
   if (state.delivery !== "pending") return;
-  if (!state.channels || !options.deliverEmail || options.signal?.aborted) {
+  const { channels, checkpoint, branch } = state;
+  const { deliverEmail, email } = options;
+  if (!channels || (!email && !deliverEmail) || options.signal?.aborted) {
     state.delivery = "disabled";
     log(state, "email.skipped");
     return;
   }
-  const { run } = state.checkpoint;
-  const send = options.deliverEmail;
-  const draft = structuredClone(state.channels.email);
+  const { run } = checkpoint;
+  const deliveryId = `${run.workflowRunId}:morning`;
   state.delivery = "sending";
   log(state, "email.started");
   await save(dir, state);
   const { signal, close } = deadline(options.stageTimeoutMs ?? 60_000, options.signal);
   try {
-    await bounded(signal, () => send(draft, {
-      deliveryId: `${run.workflowRunId}:morning`, run: structuredClone(run), signal
-    }));
-    state.delivery = "sent";
+    if (email) {
+      const input = structuredClone({ channels, checkpoint, branch });
+      state.delivery = await bounded(signal, () => dispatchDigest(email, input, deliveryId, signal));
+    } else if (deliverEmail) {
+      await bounded(signal, () => deliverEmail(structuredClone(channels.email), {
+        deliveryId, run: structuredClone(run), signal
+      }));
+      state.delivery = "sent";
+    }
   } catch {
     state.delivery = signal.aborted ? "uncertain" : "failed";
   } finally {

@@ -6,6 +6,7 @@ import type { EmailDraft, ReportChannels } from "../agents/morning-report/index.
 import type { ScanEvidence } from "../agents/repository-scanner/index.js";
 import type { PlanningDecision } from "../agents/task-planner/index.js";
 import type { SonarOptions } from "../integrations/sonarqube/client.js";
+import type { Dependencies as EmailDependencies } from "../integrations/email/delivery.js";
 
 export const agents = {
   scan: "repository-scanner", plan: "task-planner", repair: "code-repair",
@@ -27,6 +28,17 @@ export type DeliverEmail = (draft: EmailDraft, context: {
   readonly deliveryId: string; readonly run: RunContext; readonly signal: AbortSignal;
 }) => Promise<void>;
 
+/** A trusted host capability, never persisted or supplied by an agent or dashboard. */
+export interface WorkflowEmail {
+  readonly approve: (request: {
+    readonly run: RunContext;
+    readonly branch: string;
+    readonly deliveryId: string;
+    readonly recipients: readonly string[];
+  }, signal: AbortSignal) => boolean | Promise<boolean>;
+  readonly dependencies?: EmailDependencies;
+}
+
 export interface Target {
   readonly repository: string;
   readonly branch: string;
@@ -40,6 +52,8 @@ export type WorkflowOptions = {
   readonly authorize?: Authorize;
   readonly plannerProvider?: ModelProvider;
   readonly deliverEmail?: DeliverEmail;
+  /** Result-aware digest sender. Mutually exclusive with the legacy draft callback. */
+  readonly email?: WorkflowEmail;
   /** Notified only after a step and its native Omega checkpoint are safe on disk. */
   readonly onCheckpoint?: (stage: Stage, runId: string) => void | Promise<void>;
 } & (
