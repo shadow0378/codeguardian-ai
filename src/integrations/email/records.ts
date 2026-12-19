@@ -43,20 +43,31 @@ export async function claim(root: string, mode: Mode, runId: string) {
   };
 }
 
-export async function readDeliveryStatus(runId: string, mode: Mode = "digest", root = defaultRoot):
+async function readRecord(path: string) {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    // A missing claim is distinct from a record that cannot be decoded.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "";
+  }
+}
+
+export async function readDeliveryStatus(runId: string, mode: Mode = "digest", root = defaultRoot, read = readRecord):
 Promise<DeliveryRecord | { status: "not_found"; attempts: 0 }> {
   const path = pathFor(root, mode, runId);
+  // A constrained reader may reject unsafe storage. Do not mask that as an absent claim.
+  const raw = await read(path);
+  if (raw === undefined) return { status: "not_found", attempts: 0 };
   const unknown = { status: "uncertain", attempts: 0, code: "RECORD_UNREADABLE" } as const;
   try {
-    const { status, attempts, updatedAt, code } = JSON.parse(await readFile(path, "utf8"));
+    const { status, attempts, updatedAt, code } = JSON.parse(raw);
     if (!states.includes(status) || !Number.isInteger(attempts) || attempts < 0 || attempts > 3 ||
         typeof updatedAt !== "string" || new Date(updatedAt).toISOString() !== updatedAt) return unknown;
     if (status === "in_progress" && !active.has(path)) {
       return { status: "uncertain", attempts, updatedAt, code: "UNCONFIRMED_CLAIM" };
     }
     return { status, attempts, updatedAt, ...(typeof code === "string" && /^[A-Z_]{1,48}$/.test(code) && { code }) };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "not_found", attempts: 0 };
+  } catch {
     return unknown;
   }
 }
