@@ -45,7 +45,7 @@ export async function api(t: TestContext, runsRoot: string, emailRoot = join(run
     assert.equal(res.data.error.code, code, path);
     assert.equal(typeof res.data.error.message, "string");
     assert.deepEqual(Object.keys(res.data), ["error"]);
-    assert.deepEqual(Object.keys(res.data.error).sort(), ["code", "message"]);
+    assert.deepEqual(Object.keys(res.data.error).sort((a, b) => a.localeCompare(b, "en")), ["code", "message"]);
     assert.ok(!res.text.includes(runsRoot));
   }
   return { send, get, failure, port, emailRoot };
