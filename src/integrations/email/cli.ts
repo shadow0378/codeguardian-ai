@@ -34,7 +34,9 @@ async function publishPreview(path: string, content: string) {
   }
 }
 
-export async function runCommand([command, ...args]: string[], dependencies: Dependencies & { runsRoot?: string } = {}) {
+type CommandDependencies = Dependencies & { runsRoot?: string; approvedRecipient?: string };
+
+export async function runCommand([command, ...args]: string[], dependencies: CommandDependencies = {}) {
   const { root = defaultRoot, env = process.env, connect } = dependencies;
   if (command === "validate" && !args.length) return validateConfig(env);
   if (command === "preview" && (!args.length || (args.length === 2 && args[0] === "--run-id"))) {
@@ -59,7 +61,14 @@ export async function runCommand([command, ...args]: string[], dependencies: Dep
     const { html, text } = preview.draft;
     await publishPreview(path, html.replace(/<body[^>]*>/, `$&<p><strong>${label}</strong></p>`));
     await publishPreview(textPath, `${label}\n\n${text}`);
-    return { status: "preview", path, textPath };
+    return { status: "preview", path, textPath, ...("previewId" in preview && { previewId: preview.previewId }) };
+  }
+  if (command === "send-report") {
+    if (args.length !== 4 || args[0] !== "--run-id" || args[2] !== "--confirm-send" || !/^[a-f0-9]{64}$/.test(args[3])) {
+      return { status: "not_authorized", code: "REQUIRE_RUN_ID_AND_PREVIEW_CONFIRMATION" };
+    }
+    const { sendFinalizedReport } = await import("./persisted.js");
+    return sendFinalizedReport(args[1], args[3], dependencies);
   }
   if (command === "verify" && !args.length) return verifySmtp(env, connect);
   if (command === "status") {
@@ -82,12 +91,14 @@ export async function runCommand([command, ...args]: string[], dependencies: Dep
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
     const command = process.argv[2];
+    // Approval must come from the operator process, never from the SMTP settings file.
+    const approvedRecipient = command === "send-report" ? process.env.EMAIL_APPROVED_RECIPIENT : undefined;
     if (command !== "status" && !(command === "preview" && process.argv.length > 3)) {
       try { loadEnvFile(); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
-    const result = await runCommand(process.argv.slice(2));
+    const result = await runCommand(process.argv.slice(2), { approvedRecipient });
     console.log(JSON.stringify(result));
     if (process.argv[2] !== "status" && !["preview", "valid", "verified", "accepted"].includes(result.status)) process.exitCode = 1;
   } catch {
