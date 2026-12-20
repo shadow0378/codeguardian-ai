@@ -1,5 +1,7 @@
 import ts from "typescript";
 import type { MaintenanceTask } from "../../types.js";
+import { parseIntObjective } from "../parse-int-policy.js";
+import { qualifyParseInt } from "./parse-int.js";
 import { RepairFailure } from "./workspace.js";
 
 type Edit = { start: number; end: number; replacement: string };
@@ -25,6 +27,7 @@ export function propose(task: MaintenanceTask, source: string): { after: string;
   const { filePath, line } = task.issue;
   const typescript = /\.ts$/i.test(filePath);
   const markdown = /\.md$/i.test(filePath);
+  if (typescript && line !== undefined && task.objective === parseIntObjective) return qualifyParseInt(source, line);
   const objective = task.objective.trim();
   const trim = /^(?:remove|trim) trailing whitespace\.?$/i.test(objective);
   const redundant = /^remove (?:a )?redundant empty (?:typescript )?statement\.?$/i.test(objective);

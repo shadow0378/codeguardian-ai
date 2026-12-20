@@ -85,6 +85,35 @@ test("only exact TypeScript rules and scoped paths can select a repair regardles
   assert.deepEqual(await legacy({ run, issues: [scan.issues[2]] }), []);
 });
 
+test("S7773 requires the exact rule, parseInt diagnostic, eligible path, severity, line and verified issue", async () => {
+  const finding = { ...smell, rule: "typescript:S7773", message: "Prefer Number.parseInt over parseInt." };
+  const rows = [
+    finding, { ...finding, rule: undefined }, { ...finding, rule: "javascript:S7773" },
+    { ...finding, message: "Prefer Number.parseFloat over parseFloat." },
+    { ...finding, message: `${finding.message} Do something else.` },
+    { ...finding, component: `${smell.project}:guide.md` }, { ...finding, component: `${smell.project}:auth.ts` },
+    { ...finding, component: `${smell.project}:types.d.ts` }, { ...finding, severity: "CRITICAL" },
+    { ...finding, line: undefined }
+  ].map((row, index) => ({ ...row, key: `number-${index}` }));
+  const { scan, evidence } = await scanOffline(rows);
+  const reports: PlanningReport[] = [];
+  const plan = createTaskPlanner({ evidence, trustedLegacyDiagnostics: true, onReport(report) { reports.push(report); } });
+  const tasks = await plan(scan);
+  assert.equal(tasks.length, 1);
+  assert.deepEqual(tasks[0].issue, scan.issues[0]);
+  assert.equal(tasks[0].objective, "typescript:S7773: Qualify global parseInt as Number.parseInt");
+  assert.deepEqual(reports[0].decisions.map(item => item.code), [
+    "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED", "UNSUPPORTED", "PROTECTED_PATH",
+    "UNSUPPORTED_FILE", "REVIEW", "MISSING_LINE", "PLANNED"
+  ]);
+  assert.equal(evidence.verification, "verified");
+  const conflict = { ...evidence.findings[0], rule: "typescript:S1116" };
+  for (const source of [{ ...evidence, revision: "b".repeat(40) },
+    { ...evidence, findings: [...evidence.findings, conflict] }]) {
+    assert.deepEqual(await createTaskPlanner({ evidence: source, onReport() {} })(scan), []);
+  }
+});
+
 test("a rule cannot bypass the revision, exact issue or unambiguous evidence checks", async () => {
   const { scan, evidence } = await scanOffline([{ ...smell, rule: "typescript:S1116" }]);
   assert.equal(evidence.verification, "verified");

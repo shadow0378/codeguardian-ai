@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { unifiedDiff } from "@future-agi/omega-core";
 import ts from "typescript";
+import { parseIntObjective } from "../parse-int-policy.js";
+import { declaredIn, parseIntSource, standardGlobals, staticArguments, unsafeBinding } from "../parse-int-source.js";
 import { sha256 } from "../code-repair/index.js";
 import { checkPath } from "../code-repair/workspace.js";
 import { isTaskInput } from "../code-repair/omega.js";
@@ -85,6 +87,45 @@ function verifyDeclaration(source: string, end: number, trim: boolean): void {
   if (!eligible) unexpected();
 }
 
+// Recognize the actual delta, not the repair agent's strategy or summary. The prefix
+// and suffix comparison covers all arguments, trivia, line endings and unrelated bytes.
+function verifyParseInt(before: string, after: string, line: number): void {
+  let at = 0;
+  while (at < before.length && before[at] === after[at]) at++;
+  if (!before.startsWith("parseInt", at) || !after.startsWith("Number.parseInt", at) ||
+      after.slice(at + "Number.".length) !== before.slice(at)) unexpected();
+
+  const base = parseIntSource(before);
+  if (!base || base.file.getLineAndCharacterOfPosition(at).line + 1 !== line) unexpected();
+  let matches = 0;
+  const inspectBase = (node: ts.Node): void => {
+    if (unsafeBinding(node)) unexpected();
+    if (ts.isIdentifier(node) && node.text === "parseInt" &&
+        base.file.getLineAndCharacterOfPosition(node.getStart()).line + 1 === line) {
+      const call = node.parent;
+      if (node.getStart() !== at || !ts.isCallExpression(call) || call.expression !== node ||
+          !standardGlobals(base.checker, node) || !staticArguments(base.checker, call)) unexpected();
+      matches++;
+    }
+    node.forEachChild(inspectBase);
+  };
+  inspectBase(base.file);
+  if (matches !== 1) unexpected();
+
+  const candidate = parseIntSource(after);
+  if (!candidate) unexpected();
+  const qualified = (node: ts.Node): boolean | undefined => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.getStart() === at && node.expression.getText() === "Number.parseInt") {
+      const { checker } = candidate;
+      return declaredIn(checker.getSymbolAtLocation(node.expression.expression), "/lib.es5.d.ts") &&
+        declaredIn(checker.getSymbolAtLocation(node.expression.name), "/lib.es2015.core.d.ts");
+    }
+    return node.forEachChild(qualified);
+  };
+  if (!qualified(candidate.file)) unexpected();
+}
+
 function inMarkdownCode(rows: string[], index: number, old: string): boolean {
   let fence = "";
   for (const row of rows.slice(0, index)) {
@@ -122,7 +163,10 @@ export function verifyEdit({ task }: VerificationInput, base: Snapshot, candidat
   const offset = before.slice(0, i).join("\n").length + (i ? 1 : 0);
   const isTs = /\.ts$/i.test(base.path);
   if (/\.md$/i.test(base.path) && inMarkdownCode(before, i, old)) unexpected();
-  if (/^(?:trim|remove) trailing whitespace\.?$/i.test(objective)) {
+  if (task.objective === parseIntObjective) {
+    if (!isTs || task.issue.filePath !== base.path || candidate.path !== base.path || task.issue.line !== i + 1) unexpected();
+    verifyParseInt(base.text, candidate.text, i + 1);
+  } else if (/^(?:trim|remove) trailing whitespace\.?$/i.test(objective)) {
     if (!edited || edited !== old.trimEnd() || !/^[ \t]+$/.test(old.slice(edited.length))) unexpected();
     if (/\.md$/i.test(base.path) && (old.endsWith("  ") || edited.endsWith("\\"))) unexpected();
     if (isTs) verifyDeclaration(base.text, offset + edited.length, true);

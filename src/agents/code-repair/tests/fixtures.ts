@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { MaintenanceTask, TaskInput } from "../../../types.js";
+import type { ScanEvidence } from "../../repository-scanner/index.js";
+import { parseIntObjective } from "../../parse-int-policy.js";
 import { fileWorkspace, sha256, type RepairWorkspace } from "../index.js";
 
 export const sample = "See teh guide.\r\n";
@@ -28,6 +30,17 @@ export function taskInput(filePath = "docs/guide.md", objective = "Fix documenta
 export function snapshot(authorised: TaskInput, source: string | Uint8Array = sample): RepairWorkspace {
   const bytes = Buffer.from(source);
   return { authorised, baseHash: sha256(bytes), async read() { return bytes; } };
+}
+
+export function parseIntFixture(source: string, line = 1, path = "src/number.ts") {
+  const { run, task } = taskInput(path, parseIntObjective, line);
+  const issue = { ...task.issue, description: "Prefer Number.parseInt over parseInt." };
+  const input = { run, task: { ...task, issue } };
+  const offlineFixtureEvidence = {
+    run, verification: "verified", revision: run.baseCommit, analyzedAt: run.startedAt, branch: "fixture",
+    findings: [{ issue, key: "number", severity: "MINOR", rule: "typescript:S7773" }]
+  } satisfies ScanEvidence;
+  return { input, workspace: snapshot(input, source), offlineFixtureEvidence };
 }
 
 // Only fixed fixture paths are written. Untrusted task paths never reach fixture setup.

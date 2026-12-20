@@ -23,11 +23,15 @@ export async function handoff(workspace: RepairWorkspace = snapshot(taskInput())
 // must not be enough to authorise different content or a different path.
 export function altered(after: string, transform: (patch: string) => string = patch => patch) {
   const request = taskInput();
+  const patch = transform(unifiedDiff(request.task.issue.filePath, sample, after) + "\n");
+  return recordedCandidate(snapshot(request), patch);
+}
+
+export function recordedCandidate(workspace: RepairWorkspace, patch: string) {
+  const request = workspace.authorised;
   const { run, task } = request;
-  const workspace = snapshot(request);
-  const patch = transform(unifiedDiff(task.issue.filePath, sample, after) + "\n");
   const digest = sha256(JSON.stringify([run.workflowRunId, task.taskId, task.retryCount, run.baseCommit, workspace.baseHash, patch]));
-  const candidate = { patchRef: `patch:sha256:${digest}`, summary: "Corrected typo.", changedFiles: [task.issue.filePath] };
+  const candidate = { patchRef: `patch:sha256:${digest}`, summary: "Fixture candidate.", changedFiles: [task.issue.filePath] };
   const input = { ...request, change: candidate };
   const options: VerifierOptions = { workspace, candidate, resolvePatch: () => patch, tests: guideTests };
   return { input, options };

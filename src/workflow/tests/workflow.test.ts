@@ -7,7 +7,20 @@ import { startWorkflow, inspectWorkflow, resumeWorkflow, openShift, tickShift } 
 import { demoTarget, demoFinding } from "../offline.js";
 import { fixture } from "./fixtures.js";
 
-const unsupported = { ...demoFinding, key: "other", rule: "typescript:S7773", message: "Prefer Number.parseInt." };
+const unsupported = { ...demoFinding, key: "other", rule: "typescript:S7773", message: "Prefer Number.parseFloat over parseFloat." };
+
+test("a persisted S7773 plan grants no repair authority to the offline demo", async t => {
+  const { options, read } = await fixture(t, [{ ...unsupported, message: "Prefer Number.parseInt over parseInt." }]);
+  const result = await startWorkflow(demoTarget, options, "number");
+  assert.equal(result.status, "partial");
+  assert.equal(result.attempts, 0);
+  const { checkpoint, artifacts, channels } = await read("number");
+  assert.equal(checkpoint.tasks[0].objective, "typescript:S7773: Qualify global parseInt as Number.parseInt");
+  assert.equal(checkpoint.tasks[0].error?.code, "AUTHORIZATION_REQUIRED");
+  assert.deepEqual(artifacts, []);
+  assert.equal(channels?.dashboard.metrics.verified, 0);
+  assert.deepEqual(await resumeWorkflow("number", options), result);
+});
 
 test("the serial Omega graph reports only independently verified artifacts and keeps private data out of logs", async t => {
   const { root, options, read, calls } = await fixture(t);
