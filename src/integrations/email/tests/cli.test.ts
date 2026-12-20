@@ -11,9 +11,29 @@ test("preview and status are offline without configuration or credentials", asyn
   assert.equal((await runCommand(["preview"], offline)).status, "preview");
   const html = await readFile(join(root, "preview.html"), "utf8");
   assert.match(html, /Morning briefing/);
+  assert.match(html, /offline synthetic fixture/);
+  const text = await readFile(join(root, "preview.txt"), "utf8");
+  assert.match(text, /offline synthetic fixture/);
+  assert.match(text, /Run: offline-preview/);
   assert.match(html, /verified on attempt 2/);
   assert.equal((await runCommand(["status", "--run-id", "missing"], offline)).status, "not_found");
   assert.equal(counts.connect, 0);
+});
+
+test("validate checks both TLS modes offline, including disabled delivery, without exposing configuration", async t => {
+  const { dependencies, env, counts, sent } = await setup(t);
+  for (const [SMTP_PORT, SMTP_SECURE] of [["465", "true"], ["587", "false"]]) {
+    for (const EMAIL_ENABLED of [undefined, "", "false", "true"]) {
+      const config = { ...env, SMTP_PORT, SMTP_SECURE, EMAIL_ENABLED, EMAIL_TO: "one@test.invalid,ONE@test.invalid" };
+      assert.deepEqual(await runCommand(["validate"], { ...dependencies, env: config }), {
+        status: "valid", deliveryEnabled: EMAIL_ENABLED === "true", recipientCount: 1
+      });
+    }
+  }
+  assert.equal((await runCommand(["validate"], { ...dependencies, env: {} })).status, "invalid");
+  assert.equal((await runCommand(["validate", "--confirm-send"], dependencies)).status, "invalid");
+  assert.deepEqual(counts, { connect: 0, close: 0, verify: 0 });
+  assert.equal(sent.length, 0);
 });
 
 test("verify authenticates without sending and sanitizes failure while delivery is disabled", async t => {

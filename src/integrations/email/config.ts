@@ -2,6 +2,27 @@ export type Environment = Readonly<Record<string, string | undefined>>;
 
 export type ConfigError = "INVALID_ENABLED" | "INVALID_SMTP" | "MISSING_CREDENTIALS" | "INVALID_FROM" | "INVALID_RECIPIENTS";
 
+const required = ["SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASSWORD", "EMAIL_FROM", "EMAIL_TO"];
+const guidance: Record<ConfigError, string> = {
+  INVALID_ENABLED: "Set EMAIL_ENABLED to true or false, or leave it unset to disable delivery.",
+  INVALID_SMTP: "Use a DNS hostname for SMTP_HOST and pair SMTP_PORT/SMTP_SECURE as 465/true or 587/false.",
+  MISSING_CREDENTIALS: "Set nonblank SMTP_USER and SMTP_PASSWORD without control characters.",
+  INVALID_FROM: "Set EMAIL_FROM to one bare ASCII mailbox without a display name.",
+  INVALID_RECIPIENTS: "Set EMAIL_TO to comma-separated bare ASCII mailboxes without empty entries or control characters."
+};
+
+/** Offline operator preflight. Never return the parsed config or any supplied values. */
+export function validateConfig(env: Environment) {
+  const enabled = env.EMAIL_ENABLED;
+  const missing = required.filter(name => !env[name]?.trim());
+  if (missing.length) {
+    return { status: "invalid", code: "MISSING_CONFIGURATION", message: `Set these required fields: ${missing.join(", ")}.` };
+  }
+  const config = enabled && enabled !== "true" && enabled !== "false" ? "INVALID_ENABLED" : readConfig(env);
+  if (typeof config === "string") return { status: "invalid", code: config, message: guidance[config] };
+  return { status: "valid", deliveryEnabled: enabled === "true", recipientCount: config.recipients.length };
+}
+
 export interface EmailConfig {
   host: string;
   port: number;
