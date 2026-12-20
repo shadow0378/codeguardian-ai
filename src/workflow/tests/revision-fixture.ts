@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { unifiedDiff } from "@future-agi/omega-core";
 import { sha256 } from "../../agents/code-repair/index.js";
@@ -25,16 +25,31 @@ const row = { key: "fixture-number", component: `${project}:${path}`, message: "
 export const finding = mapFinding(row, project, organization);
 export const policy = { suiteHash: sha256("number-fixture-v1"), requireSonar: false };
 
+// Require a system installation. Never fall back to PATH or a per-user Git.
+async function systemGit() {
+  const git = process.platform === "win32" ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/usr/bin/git";
+  assert.equal(await realpath(git), git, "Refusing a redirected system Git path");
+  const file = await lstat(git);
+  assert.ok(file.isFile(), "Expected a regular Git executable");
+  // Windows relies on the Program Files ACL; POSIX mode bits do not describe it.
+  if (process.platform !== "win32") {
+    const entries = [file, await lstat("/usr/bin"), await lstat("/usr"), await lstat("/")];
+    assert.ok(entries.every(({ uid, mode }) => uid === 0 && (mode & 0o022) === 0), "Unsafe system Git permissions");
+  }
+  return git;
+}
+
 // Git owns the synthetic object IDs. The independently approved source digest remains SHA-256.
 export async function objects(t: TestContext, source = before, mode = "100644", alias = false, objectFormat = "sha1") {
   assert.ok(objectFormat === "sha1" || objectFormat === "sha256");
+  const git = await systemGit();
   const repo = await realpath(await mkdtemp(join(tmpdir(), "guardian-git-")));
   t.after(() => rm(repo, { recursive: true, force: true }));
-  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: repo, GIT_CONFIG_NOSYSTEM: "1" };
-  execFileSync("git", ["init", "--quiet", "--bare", "--template=", `--object-format=${objectFormat}`], { cwd: repo, env });
+  const env = { PATH: dirname(git), HOME: repo, GIT_CONFIG_NOSYSTEM: "1" };
+  execFileSync(git, ["init", "--quiet", "--bare", "--template=", `--object-format=${objectFormat}`], { cwd: repo, env });
   const root = join(repo, "objects");
   async function store(kind: "blob" | "tree" | "commit", body: Buffer) {
-    const id = execFileSync("git", ["--git-dir=.", "hash-object", "-w", "-t", kind, "--no-filters", "--stdin"],
+    const id = execFileSync(git, ["--git-dir=.", "hash-object", "-w", "-t", kind, "--no-filters", "--stdin"],
       { cwd: repo, env, input: body, encoding: "utf8" }).trim();
     assert.match(id, objectFormat === "sha1" ? /^[0-9a-f]{40}$/ : /^[0-9a-f]{64}$/);
     const file = join(root, id.slice(0, 2), id.slice(2));
