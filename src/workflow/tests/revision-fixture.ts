@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { deflateSync } from "node:zlib";
 import { unifiedDiff } from "@future-agi/omega-core";
 import { sha256 } from "../../agents/code-repair/index.js";
 import { classify, makeTask } from "../../agents/task-planner/policy.js";
@@ -26,16 +25,21 @@ const row = { key: "fixture-number", component: `${project}:${path}`, message: "
 export const finding = mapFinding(row, project, organization);
 export const policy = { suiteHash: sha256("number-fixture-v1"), requireSonar: false };
 
-// Only synthetic, bare loose objects. No repository initialization, checkout, Git writes or shell.
-export async function objects(t: TestContext, source = before, mode = "100644", alias = false, algorithm = "sha1") {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "guardian-git-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  async function store(kind: string, body: Buffer) {
-    const bytes = Buffer.concat([Buffer.from(`${kind} ${body.length}\0`), body]);
-    const id = createHash(algorithm).update(bytes).digest("hex");
+// Git owns the synthetic object IDs. The independently approved source digest remains SHA-256.
+export async function objects(t: TestContext, source = before, mode = "100644", alias = false, objectFormat = "sha1") {
+  assert.ok(objectFormat === "sha1" || objectFormat === "sha256");
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "guardian-git-")));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: repo, GIT_CONFIG_NOSYSTEM: "1" };
+  execFileSync("git", ["init", "--quiet", "--bare", "--template=", `--object-format=${objectFormat}`], { cwd: repo, env });
+  const root = join(repo, "objects");
+  async function store(kind: "blob" | "tree" | "commit", body: Buffer) {
+    const id = execFileSync("git", ["--git-dir=.", "hash-object", "-w", "-t", kind, "--no-filters", "--stdin"],
+      { cwd: repo, env, input: body, encoding: "utf8" }).trim();
+    assert.match(id, objectFormat === "sha1" ? /^[0-9a-f]{40}$/ : /^[0-9a-f]{64}$/);
     const file = join(root, id.slice(0, 2), id.slice(2));
-    await mkdir(dirname(file), { recursive: true });
-    await writeFile(file, deflateSync(bytes), { flag: "wx" });
+    // Git writes read-only objects; tampering tests need writable copies in this disposable store.
+    await chmod(file, 0o600);
     return { id, file };
   }
   const blob = await store("blob", Buffer.from(source));
