@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AgentExecutionEvent, AgentOutput, ExecutionError } from "../../types.js";
+import { matchesParseIntFixture, parseIntObjective, type ParseIntFixtureOptions } from "../parse-int-policy.js";
 import { applyPatch, checkIdentity, checkScope, verifyEdit } from "./candidate.js";
 import { compilePair, regressions, testPair, validFormatting, type Comparison, type TrustedTest } from "./checks.js";
 import { readBase, VerificationFailure, type VerificationInput, type VerificationSource } from "./workspace.js";
 
 export type VerificationOutput = AgentOutput<"quality-verifier">;
-export interface VerifierOptions extends VerificationSource {
+export interface VerifierOptions extends VerificationSource, ParseIntFixtureOptions {
   readonly tests?: readonly TrustedTest[];
   readonly timeoutMs?: number;
   readonly requireSonar?: boolean;
@@ -26,6 +27,7 @@ function requireCheck(value: boolean, code: string, message: string): void {
 export function createQualityVerifier(options: VerifierOptions) {
   const { workspace, resolvePatch, timeoutMs = 30_000, onEvent, requireSonar = false } = options;
   const authorised = structuredClone(workspace.authorised);
+  const inScope = authorised.task.objective !== parseIntObjective || matchesParseIntFixture(authorised, options.offlineFixtureEvidence);
   const candidate = structuredClone(options.candidate);
   const tests = [...(options.tests ?? [])];
   const source: VerificationSource = {
@@ -107,7 +109,10 @@ export function createQualityVerifier(options: VerifierOptions) {
 
     emit("running", "Checking the authorised repair candidate.");
     try {
-      await check("identity", () => checkIdentity(input, source), () => ({ patchRef }));
+      await check("identity", () => {
+        checkIdentity(input, source);
+        requireCheck(inScope, "UNAUTHORISED_TASK", "Expected matching offline fixture evidence for this task.");
+      }, () => ({ patchRef }));
       await check("file-scope", () => checkScope(input), () => ({ files: 1 }));
       const base = await check("base-snapshot", () => readBase(source.workspace, controller.signal), file => ({ hash: file.hash }));
       const proposed = await check("patch-integrity", async () => {

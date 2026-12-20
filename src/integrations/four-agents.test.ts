@@ -16,14 +16,17 @@ import { analysis, history, offline, page, project, run } from "./sonarqube/fixt
 // not a claim about GitHub main. The disposable repository never needs a commit.
 const original = "const value: number = 1;;\n";
 const corrected = "const value: number = 1;\n";
-const unsupported = "const count = parseInt('42', 10);\n";
+const numberSource = "const count = parseInt('42', 10);\n";
+const numberCandidate = "const count = Number.parseInt('42', 10);\n";
 const context = { ...run, repository: "offline/phase-6-2" };
 const branchList = { branches: [{ name: "main", type: "LONG", analysisDate: analysis.date }] };
 const rows = [
   { key: "offline-number", rule: "typescript:S7773", component: `${project}:number.ts`,
     message: "Prefer `Number.parseInt` over `parseInt`.", severity: "MINOR", line: 1, creationDate: analysis.date },
   { key: "offline-extra-semi", rule: "typescript:S1116", component: `${project}:value.ts`,
-    message: "Extra semicolon", severity: "MINOR", line: 1, creationDate: analysis.date }
+    message: "Extra semicolon", severity: "MINOR", line: 1, creationDate: analysis.date },
+  { key: "offline-unsupported", rule: "typescript:S109", component: `${project}:number.ts`,
+    message: "Replace this magic number.", severity: "MINOR", line: 1, creationDate: analysis.date }
 ];
 
 async function planFixture(t: TestContext) {
@@ -34,10 +37,10 @@ async function planFixture(t: TestContext) {
   });
   // No scanner-controlled paths enter the fixture writer.
   await writeFile(join(root, "value.ts"), original, { flag: "wx" });
-  await writeFile(join(root, "number.ts"), unsupported, { flag: "wx" });
+  await writeFile(join(root, "number.ts"), numberSource, { flag: "wx" });
   const assertOriginals = async () => {
     assert.deepEqual(await readFile(join(root, "value.ts")), Buffer.from(original));
-    assert.deepEqual(await readFile(join(root, "number.ts")), Buffer.from(unsupported));
+    assert.deepEqual(await readFile(join(root, "number.ts")), Buffer.from(numberSource));
   };
 
   const events: AgentExecutionEvent[] = [];
@@ -51,22 +54,25 @@ async function planFixture(t: TestContext) {
   assert.equal(evidence[0].revision, context.baseCommit);
   assert.equal(evidence[0].verification, "verified");
   assert.deepEqual(evidence[0].findings.map(item => item.rule), rows.map(item => item.rule));
-  assert.equal(scan.issues.length, 2);
+  assert.equal(scan.issues.length, 3);
   const tasks = await createTaskPlanner({
     evidence: evidence[0], onEvent, onReport(report) { reports.push(report); }
   })(scan);
   assert.deepEqual(reports[0].run, context);
   assert.deepEqual(reports[0].decisions.map(item => [item.issue.filePath, item.code]), [
-    ["number.ts", "UNSUPPORTED"], ["value.ts", "PLANNED"]
+    ["number.ts", "UNSUPPORTED"], ["value.ts", "PLANNED"], ["number.ts", "PLANNED"]
   ]);
-  assert.equal(tasks.length, 1);
-  const [task] = tasks;
+  assert.equal(tasks.length, 2);
+  const [task, numberTask] = tasks;
+  assert.deepEqual(numberTask.issue, scan.issues[0]);
+  assert.equal(numberTask.objective, "typescript:S7773: Qualify global parseInt as Number.parseInt");
   assert.equal(task.objective, "Remove redundant empty TypeScript statement");
   assert.deepEqual(task.issue, scan.issues[1]);
   const input: TaskInput = { run: scan.run, task };
   // The trusted host grants just this reviewed fixture and its independently known base bytes.
   const workspace = fileWorkspace(root, input, sha256(original));
-  return { input, workspace, onEvent, events, assertOriginals };
+  return { input, workspace, onEvent, events, assertOriginals, root,
+    numberInput: { run: scan.run, task: numberTask }, offlineFixtureEvidence: evidence[0] };
 }
 
 async function invoke<A extends "code-repair" | "quality-verifier">(agent: A, tools: ToolRegistry,
@@ -125,6 +131,37 @@ test("offline scanner → planner → authorised Omega repair → independent ve
     ["repository-scanner", "task-planner", "code-repair", "quality-verifier"]);
   assert.equal(events.at(-1)?.status, "failed");
   assert.ok(events.every(event => event.workflowRunId === context.workflowRunId && event.traceId === context.traceId));
+  await assertOriginals();
+});
+
+test("S7773 scanner → planner → fixture-only Omega repair → independent edit check leaves the files intact", async t => {
+  const { root, numberInput: input, offlineFixtureEvidence, assertOriginals } = await planFixture(t);
+  const workspace = fileWorkspace(root, input, sha256(numberSource));
+  const repair = createCodeRepairAgent({ workspace, offlineFixtureEvidence });
+  const result = await invoke("code-repair", codeRepairRegistry(repair), input);
+  assert.equal(result.outcome.status, "succeeded");
+  const candidate = result.outcome.change;
+  assert.deepEqual(candidate.changedFiles, ["number.ts"]);
+  assert.equal(repair.resolvePatch(candidate.patchRef),
+    "diff --git a/number.ts b/number.ts\n--- a/number.ts\n+++ b/number.ts\n@@ -1,1 +1,1 @@\n" +
+    "-const count = parseInt('42', 10);\n+const count = Number.parseInt('42', 10);\n");
+  await assertOriginals();
+  const seen: string[] = [];
+  const verifier = createQualityVerifier({ workspace, offlineFixtureEvidence, candidate, resolvePatch: repair.resolvePatch,
+    tests: [file => {
+      seen.push(file.text);
+      return file.path === "number.ts" && (file.text === numberSource || file.text === numberCandidate);
+    }]
+  });
+  const verified = await invoke("quality-verifier", qualityVerifierRegistry(verifier), { ...input, change: candidate });
+  assert.equal(verified.outcome.status, "succeeded", JSON.stringify(verified));
+  assert.equal(verified.patchRef, candidate.patchRef);
+  assert.deepEqual(seen, [numberSource, numberCandidate]);
+  assert.deepEqual(verified.checks.filter(check => check.status === "passed").map(check => check.name), [
+    "identity", "file-scope", "base-snapshot", "patch-integrity", "expected-change", "formatting",
+    "typescript", "automated-tests", "regression"
+  ]);
+  assert.equal(verified.checks.find(check => check.name === "sonarqube")?.status, "skipped");
   await assertOriginals();
 });
 

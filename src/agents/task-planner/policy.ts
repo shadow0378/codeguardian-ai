@@ -1,8 +1,8 @@
 import type { UUID } from "node:crypto";
 import type { MaintenanceTask, RepositoryIssue, RunContext } from "../../types.js";
 import { checkPath, RepairFailure, sha256 } from "../code-repair/workspace.js";
+import { isParseIntDiagnostic, parseIntObjective } from "../parse-int-policy.js";
 
-// Only whole, known diagnostics can select an objective. Never extract replacement text or code.
 const whitespace = new Set([
   "Trim trailing whitespace", "Remove trailing whitespace", "Remove the trailing whitespace on this line"
 ]);
@@ -50,8 +50,7 @@ export function classify(issue: RepositoryIssue, rule: string | undefined, trust
   // Case aliases must share one reservation on Windows. Plain text has the smallest scope.
   const file = issue.filePath.toLowerCase();
   const scope = file.endsWith(".ts") ? 2 : file.endsWith(".md") ? 1 : 0;
-  // Sonar rule IDs select candidates, never edits. Agent 3 must still match the precise AST site.
-  // Only the explicit legacy adapter may consider text, and never when a rule was supplied.
+  // Only the explicit legacy adapter may select an objective from text alone.
   const diagnostic = rule === undefined && trustedLegacyDiagnostics ? issue.description.trim().replace(/\.$/, "") : "";
   const base = { issue, file, scope };
   if ((scope === 2 && rule === "typescript:S1131") || whitespace.has(diagnostic)) {
@@ -60,6 +59,7 @@ export function classify(issue: RepositoryIssue, rule: string | undefined, trust
   if (scope === 2 && (rule === "typescript:S1116" || emptyStatement.has(diagnostic))) {
     return { ...base, objective: "Remove redundant empty TypeScript statement", risk: 2 };
   }
+  if (isParseIntDiagnostic(issue, rule)) return { ...base, objective: parseIntObjective, risk: 3 };
   if (scope !== 2 && typo.has(diagnostic)) return { ...base, objective: "Fix documentation typo", risk: 1 };
   return "UNSUPPORTED";
 }

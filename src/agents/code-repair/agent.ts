@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentExecutionEvent, AgentInput, AgentOutput, ExecutionError } from "../../types.js";
+import { matchesParseIntFixture, parseIntObjective, type ParseIntFixtureOptions } from "../parse-int-policy.js";
 import { isTaskInput } from "./omega.js";
 import { PatchStore } from "./patch.js";
 import { propose } from "./strategies.js";
@@ -8,7 +9,7 @@ import { checkPath, decodeSnapshot, RepairFailure, type RepairWorkspace } from "
 
 export type CodeRepairInput = AgentInput<"code-repair">;
 export type CodeRepairOutput = AgentOutput<"code-repair">;
-export interface CodeRepairOptions {
+export interface CodeRepairOptions extends ParseIntFixtureOptions {
   readonly workspace: RepairWorkspace;
   readonly dryRun?: boolean;
   readonly timeoutMs?: number;
@@ -36,8 +37,9 @@ function authorised(input: CodeRepairInput, grant: CodeRepairInput): boolean {
 
 // One instance per authorised task. The coordinator, not this agent, schedules
 // subsequent attempts. Never let a late read own the continuation that publishes.
-export function createCodeRepairAgent({ workspace, dryRun = false, timeoutMs = 5000, onEvent }: CodeRepairOptions) {
+export function createCodeRepairAgent({ workspace, dryRun = false, timeoutMs = 5000, onEvent, offlineFixtureEvidence }: CodeRepairOptions) {
   const grant = structuredClone(workspace.authorised);
+  const inScope = grant.task.objective !== parseIntObjective || matchesParseIntFixture(grant, offlineFixtureEvidence);
   const baseHash = workspace.baseHash;
   const patches = new PatchStore();
   // workflowRunId and taskId are pinned by the grant. retryCount is the
@@ -73,7 +75,7 @@ export function createCodeRepairAgent({ workspace, dryRun = false, timeoutMs = 5
       }
       checkPath(task.issue.filePath);
       const actionable = ["pending", "running", "retrying"];
-      if (!authorised(input, grant) || !actionable.includes(task.status) || !actionable.includes(grant.task.status) ||
+      if (!inScope || !authorised(input, grant) || !actionable.includes(task.status) || !actionable.includes(grant.task.status) ||
           task.issue.severity === "high" || task.issue.severity === "critical") {
         throw new RepairFailure("UNAUTHORISED_TASK", "Task is outside the authorised low-risk scope.");
       }
