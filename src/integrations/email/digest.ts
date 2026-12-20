@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { WorkflowCheckpoint } from "../../types.js";
 import type { EmailDraft, ReportChannels } from "../../agents/morning-report/index.js";
-import { readCheckpoint } from "../../agents/morning-report/checkpoint.js";
+import { attemptKey, readCheckpoint, type Records } from "../../agents/morning-report/checkpoint.js";
 import { renderEmail } from "../../agents/morning-report/email.js";
 import { display } from "../../agents/morning-report/evidence.js";
 
@@ -36,17 +36,40 @@ function githubLinks(repository: string, baseCommit: string): [string, string][]
   return links;
 }
 
+// A failed repair can mark a task as conflicted without contradicting any verifier result.
+// Keep the recorded attempt count even when the outcome breakdown cannot be trusted.
+function verificationOutcomes({ checkpoint, verifications, repairs, timeline }: Records): string {
+  if (!verifications.size) return "None recorded";
+  const conflict = "Conflicting evidence — review required";
+  const retries = new Map(checkpoint.tasks.map(task => [task.taskId, task.retryCount]));
+  for (const row of checkpoint.verifications) {
+    const key = attemptKey(row);
+    if (!isDeepStrictEqual(row, verifications.get(key)) || row.retryCount > retries.get(row.taskId)!) return conflict;
+    const repair = repairs.get(key);
+    if (repair && (repair.outcome.status === "failed" || repair.outcome.change.patchRef !== row.patchRef ||
+        Date.parse(row.endedAt) < Date.parse(repair.endedAt))) return conflict;
+    if (row.outcome.status === "succeeded" && row.checks.some(check => check.status === "failed")) return conflict;
+  }
+  for (const { step, status } of timeline) {
+    if (step.agent !== "quality-verifier" || (status !== "succeeded" && status !== "failed")) continue;
+    const result = verifications.get(attemptKey(step));
+    if (result && result.outcome.status !== status) return conflict;
+  }
+  const passed = [...verifications.values()].filter(row => row.outcome.status === "succeeded").length;
+  return `${passed} succeeded · ${verifications.size - passed} failed`;
+}
+
 function overview({ channels, checkpoint, branch, completedAt }: DigestInput): [string, string | number][] {
   const { report, metrics, checkpoint: identity } = channels.dashboard;
-  const { repairs, verifications, conflicts } = readCheckpoint(checkpoint);
-  if (!isDeepStrictEqual(report.run, checkpoint.run) || identity.id !== checkpoint.id || identity.phase !== checkpoint.phase ||
+  const records = readCheckpoint(checkpoint);
+  const { repairs, verifications } = records;
+  if (metrics.verificationAttempts !== verifications.size || !isDeepStrictEqual(report.run, checkpoint.run) ||
+      identity.id !== checkpoint.id || identity.phase !== checkpoint.phase ||
       identity.createdAt !== checkpoint.createdAt || !isDeepStrictEqual(identity.nextStep, checkpoint.nextStep)) {
     throw new Error("Report and checkpoint do not match.");
   }
   const attempted = new Set([...repairs.values(), ...verifications.values()].map(row => row.taskId));
   const unresolved = new Set(report.unresolved.map(task => task.issue.issueId));
-  const checks = [...verifications.values()];
-  const passed = checks.filter(item => item.outcome.status === "succeeded").length;
   const elapsed = completedAt ? Date.parse(completedAt) - Date.parse(report.run.startedAt) : metrics.elapsedToCheckpointMs;
   if (completedAt !== undefined && (!completedAt.endsWith("Z") || !Number.isFinite(elapsed) || elapsed === null || elapsed < 0)) {
     throw new Error("Invalid completion time.");
@@ -60,8 +83,7 @@ function overview({ channels, checkpoint, branch, completedAt }: DigestInput): [
     ["Unresolved issues (including unplanned)", unresolved.size + metrics.unplanned],
     ["Failed tasks", checkpoint.tasks.filter(task => task.status === "failed").length],
     ["Task retries", metrics.taskRetries], ["Recovered tasks", channels.dashboard.recovery.recovered.length],
-    ["Verification attempts", conflicts.size ? "Conflicting evidence — review required" :
-      checks.length ? `${passed} succeeded · ${checks.length - passed} failed` : "None recorded"]
+    ["Verification attempts", metrics.verificationAttempts], ["Verification outcomes", verificationOutcomes(records)]
   ];
 }
 
