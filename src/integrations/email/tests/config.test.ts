@@ -1,8 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readConfig } from "../config.js";
+import { readConfig, validateConfig } from "../config.js";
 import { createSmtpClient } from "../transport.js";
 import { environment } from "./fixtures.js";
+
+test("offline validation reports missing field names and fixed guidance, never supplied values", () => {
+  const empty = validateConfig({});
+  assert.equal(empty.code, "MISSING_CONFIGURATION");
+  for (const name of Object.keys(environment()).filter(name => name !== "EMAIL_ENABLED")) {
+    assert.ok(empty.message?.includes(name));
+  }
+  const env = environment();
+  for (const [field, value, code] of [
+    ["SMTP_PORT", "2525", "INVALID_SMTP"], ["SMTP_PORT", "465", "INVALID_SMTP"],
+    ["SMTP_SECURE", "true", "INVALID_SMTP"], ["SMTP_HOST", "smtp://private.invalid", "INVALID_SMTP"],
+    ["SMTP_USER", "private\nlogin", "MISSING_CREDENTIALS"], ["SMTP_PASSWORD", "  ", "MISSING_CONFIGURATION"],
+    ["EMAIL_FROM", "Private <private@test.invalid>", "INVALID_FROM"], ["EMAIL_TO", "private@test.invalid,", "INVALID_RECIPIENTS"],
+    ["EMAIL_ENABLED", "private-token", "INVALID_ENABLED"]
+  ]) {
+    const result = validateConfig({ ...env, [field]: value });
+    assert.equal(result.status, "invalid");
+    assert.equal(result.code, code);
+    assert.ok(result.message?.includes(field));
+    const output = JSON.stringify(result);
+    for (const secret of ["private", env.SMTP_USER!, env.SMTP_PASSWORD!, env.EMAIL_FROM!, env.EMAIL_TO!]) {
+      assert.ok(!output.includes(secret));
+    }
+  }
+});
 
 test("require credentials, a DNS host, consistent TLS settings and a single sender", () => {
   for (const field of ["SMTP_USER", "SMTP_PASSWORD"]) {

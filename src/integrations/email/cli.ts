@@ -1,8 +1,11 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { pathToFileURL } from "node:url";
 import { createMorningReportGenerator, type ReportChannels } from "../../agents/morning-report/index.js";
+import { directoryExists } from "../../server/readers/files.js";
+import { validateConfig } from "./config.js";
 import { createDelivery, type Dependencies } from "./delivery.js";
 import { composeDigest } from "./digest.js";
 import { defaultRoot, readDeliveryStatus } from "./records.js";
@@ -20,14 +23,43 @@ async function sample(workflowRunId: string) {
   return { channels, checkpoint, branch };
 }
 
-export async function runCommand([command, ...args]: string[], dependencies: Dependencies = {}) {
+// Replace preview files rather than following a pre-existing link into workflow or claim storage.
+async function publishPreview(path: string, content: string) {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temp, content, { flag: "wx", mode: 0o600 });
+  try {
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+export async function runCommand([command, ...args]: string[], dependencies: Dependencies & { runsRoot?: string } = {}) {
   const { root = defaultRoot, env = process.env, connect } = dependencies;
-  if (command === "preview" && !args.length) {
-    const { html } = composeDigest(await sample("offline-preview"), env.DASHBOARD_URL);
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    const path = resolve(root, "preview.html");
-    await writeFile(path, html, { mode: 0o600 });
-    return { status: "preview", path };
+  if (command === "validate" && !args.length) return validateConfig(env);
+  if (command === "preview" && (!args.length || (args.length === 2 && args[0] === "--run-id"))) {
+    const id = args[1];
+    let preview;
+    if (id === undefined) {
+      preview = { mode: "fixture", draft: composeDigest(await sample("offline-preview"), env.DASHBOARD_URL) };
+    } else {
+      const { persistedPreview } = await import("./persisted.js");
+      try {
+        preview = await persistedPreview(id, dependencies.runsRoot);
+      } catch {
+        return { status: "invalid", code: "INVALID_REPORT", message: "Check the run ID and trusted checkpoint for a complete, consistent report." };
+      }
+    }
+    const label = preview.mode === "fixture" ? "Preview only: offline synthetic fixture"
+      : preview.mode === "offline" ? "Preview only: saved offline / synthetic workflow" : "Preview only: saved live workflow";
+    const name = id === undefined ? "preview" : `preview-${id}`;
+    const path = resolve(root, `${name}.html`);
+    const textPath = resolve(root, `${name}.txt`);
+    if (!await directoryExists(resolve(root))) await mkdir(root, { recursive: true, mode: 0o700 });
+    const { html, text } = preview.draft;
+    await publishPreview(path, html.replace(/<body[^>]*>/, `$&<p><strong>${label}</strong></p>`));
+    await publishPreview(textPath, `${label}\n\n${text}`);
+    return { status: "preview", path, textPath };
   }
   if (command === "verify" && !args.length) return verifySmtp(env, connect);
   if (command === "status") {
@@ -49,14 +81,15 @@ export async function runCommand([command, ...args]: string[], dependencies: Dep
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    if (process.argv[2] !== "status") {
+    const command = process.argv[2];
+    if (command !== "status" && !(command === "preview" && process.argv.length > 3)) {
       try { loadEnvFile(); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
     const result = await runCommand(process.argv.slice(2));
     console.log(JSON.stringify(result));
-    if (process.argv[2] !== "status" && !["preview", "verified", "accepted"].includes(result.status)) process.exitCode = 1;
+    if (process.argv[2] !== "status" && !["preview", "valid", "verified", "accepted"].includes(result.status)) process.exitCode = 1;
   } catch {
     console.error("Email command failed. Check local configuration and storage permissions.");
     process.exitCode = 1;

@@ -12,7 +12,25 @@ npm.cmd run test:email
 npm.cmd test
 ```
 
-Preview uses the Morning Report offline checkpoint fixture, not a live run. It overwrites only the local ignored HTML preview. The CLI loads `.env` if present (existing process environment wins). Configure locally, never in a tracked file or a shell command containing a secret:
+`email:preview` builds a new **offline synthetic fixture**. Its labeled HTML and plain text are saved as `.omega/email/preview.html` and `.omega/email/preview.txt`. It is not evidence from a selected dashboard run. The standalone test also generates a fresh fixture, not an existing report.
+
+### Preview a saved workflow (offline, no SMTP)
+
+```powershell
+$runId = Read-Host 'Logical workflow run ID'
+npm.cmd run email:preview -- --run-id $runId
+if ($LASTEXITCODE -ne 0) { throw 'Preview failed. Do not use an earlier preview.' }
+Start-Process -FilePath ".\.omega\email\preview-$runId.html"
+notepad.exe ".\.omega\email\preview-$runId.txt"
+```
+
+Select the exact `workflowRunId` from the dashboard, **not** an Omega ID, path, checkpoint ID or `:morning` callback ID. This command reads only the trusted `runs/<id>/checkpoint.json` publication from the repository root. It verifies the saved run, report, metrics and draft against the checkpoint. Missing, unsafe, incomplete or inconsistent evidence fails without falling back to synthetic data. It does not run the agents, resume work, write history, alter receipts or create delivery claims.
+
+Both formats identify the evidence as a saved offline/synthetic or live workflow. Even for a saved live workflow, preview is local only. Compare the run ID, generated time, findings, verified and unresolved counts with the same dashboard run. The briefing uses elapsed time to checkpoint, as at dispatch. A saved preview does not load `.env` or insert a current `DASHBOARD_URL` into historical evidence. Treat previews as private report content. Repeating a successful preview replaces the two local files for that ID. No command here sends a finalized report.
+
+### Offline SMTP preflight
+
+Configure locally, never in a tracked file or a shell command containing a secret. `validate`, fixture preview, `verify` and `test` load `.env` from the working directory if present (existing process environment wins). Status and saved preview do not. Use a fresh PowerShell session without unexpected environment overrides:
 
 ```powershell
 if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
@@ -21,13 +39,41 @@ notepad.exe .env
 
 Leave `EMAIL_ENABLED=false` initially. Set `SMTP_HOST` to a DNS hostname, `SMTP_PORT` and `SMTP_SECURE` to `465`/`true` (implicit TLS) or `587`/`false` (required STARTTLS). Both enforce TLS 1.2+ with certificate validation and authentication using `SMTP_USER` and `SMTP_PASSWORD`. `EMAIL_FROM` is one bare mailbox; `EMAIL_TO` is a comma-separated list of bare ASCII mailboxes, delivered as blind copies. `DASHBOARD_URL` is optional: use only a trusted, public HTTPS link to the report, never credentials, signed links or tokens. Keep the local file private. Never use `VITE_` prefixes, print environment values, or put secrets in workflow data.
 
-**Live operator commands** (not part of automated testing): verify validates the settings and connects/authenticates, even while delivery is disabled. It never submits a message or proves the server will accept mail for a particular mailbox.
+For an eligible Gmail account with 2-Step Verification and a separately authorized app password, use `smtp.gmail.com` and the full Gmail address for both username and sender. Replace placeholders privately; do not use the normal account password.
+
+```dotenv
+EMAIL_ENABLED=false
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=<AUTHORIZED_GMAIL_ADDRESS>
+SMTP_PASSWORD=<AUTHORIZED_APP_PASSWORD>
+EMAIL_FROM=<AUTHORIZED_GMAIL_ADDRESS>
+EMAIL_TO=<ONE_APPROVED_TEST_MAILBOX>
+DASHBOARD_URL=
+```
+
+```powershell
+node --import tsx src/integrations/email/cli.ts validate
+```
+
+This parses the settings without DNS, SMTP, authentication, sending or delivery records. Success (exit 0) reports `valid`, `deliveryEnabled` and the distinct `recipientCount`, never the supplied values. Missing, empty or `false` enablement means disabled; only `true` enables sending. Invalid settings return a fixed code and field guidance (exit 1). Correct the indicated settings privately and recheck. For the first test require `deliveryEnabled: false` and `recipientCount: 1`. Validation cannot establish credential validity, account eligibility or sender authorization.
+
+### Live operator commands — separate approvals required
+
+**Authentication approval only:** verify validates the settings and connects/authenticates, even while delivery is disabled. It never submits a message or proves the server will accept mail for a particular mailbox.
 
 ```powershell
 npm.cmd run email:verify
 ```
 
-Only after approval and checking the **single** configured test recipient, run the following in a fresh PowerShell session. Use a stable, non-secret test ID. The test submits at most once and labels the offline fixture in the subject. Reuse the same ID to check it; changing IDs authorizes a separate message.
+**One delivery approval:** only after `verified`, independently approve the sender, **single** configured recipient, fixture and stable non-secret test ID. Check the test claim first (offline):
+
+```powershell
+npm.cmd run email:status -- --test --run-id test-001
+```
+
+Proceed only for `not_found` in the correct persistent store. In a fresh session with the same approved configuration and `EMAIL_ENABLED=false` in `.env`, the next block temporarily enables **one real test email** labeled as an offline fixture. The final status check is offline. Do not change IDs or delete claims to force another submission.
 
 ```powershell
 $env:EMAIL_ENABLED = 'true'
@@ -46,7 +92,9 @@ $runId = Read-Host 'Workflow run ID'
 npm.cmd run email:status -- --run-id $runId
 ```
 
-## Shreyan: integration after the reporting step
+## Existing workflow integration and trusted host usage
+
+The [workflow CLI](../../workflow/README.md#email-authorization) already dispatches approved live digests after durable publication. Do not add a second sender. Test records never appear on the dashboard, which reads only the digest claim for the logical workflow run. The following is the equivalent boundary for a separate trusted host, not a standalone operator send command.
 
 `deliverMorningReport(input: DeliveryInput): Promise<DeliveryResult>` is exported from `src/integrations/email/index.ts`. Load environment variables in the **server process** before calling it. Capture `ReportChannels` from the existing `onReport` callback, which must not send or throw. The Omega tool's JSON return value alone is only `MorningReport`, not the drafts. Keep channels scoped to one run.
 
