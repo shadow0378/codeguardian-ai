@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { WorkflowCheckpoint } from "../../types.js";
+import type { RunStatus } from "../../workflow/types.js";
 import type { EmailDraft, ReportChannels } from "../../agents/morning-report/index.js";
 import { attemptKey, readCheckpoint, type Records } from "../../agents/morning-report/checkpoint.js";
 import { renderEmail } from "../../agents/morning-report/email.js";
@@ -10,6 +11,7 @@ export interface DigestInput {
   readonly checkpoint: WorkflowCheckpoint;
   readonly branch?: string;
   readonly completedAt?: string;
+  readonly savedWorkflow?: { status: RunStatus; excluded: number };
 }
 
 function escape(value: string): string {
@@ -90,11 +92,16 @@ function overview({ channels, checkpoint, branch, completedAt }: DigestInput): [
 export function composeDigest(input: DigestInput, dashboardUrl?: string): EmailDraft {
   const { dashboard, email } = input.channels;
   const rows = overview(input);
+  if (input.savedWorkflow) {
+    rows.unshift(["Workflow outcome", input.savedWorkflow.status],
+      ["Excluded findings without a task (not repairs)", input.savedWorkflow.excluded]);
+  }
   // Only insert the agent's escaped draft, never arbitrary HTML from an external caller.
   if (!isDeepStrictEqual(email, renderEmail(dashboard)) || /[\r\n]/.test(email.subject)) throw new Error("Invalid email draft.");
   const { repository, baseCommit } = dashboard.report.run;
   const links = githubLinks(repository, baseCommit);
-  const url = reportLink(dashboardUrl);
+  // Historical delivery must not add a current link that was absent from the reviewed preview.
+  const url = input.savedWorkflow ? undefined : reportLink(dashboardUrl);
   const title = "Morning briefing";
   const footer = "CodeGuardian AI · Team Binary Bandits";
   const text = [title, ...rows.map(([name, value]) => `${name}: ${value}`), "", email.text, "",
@@ -116,5 +123,8 @@ export function composeDigest(input: DigestInput, dashboardUrl?: string): EmailD
   const tableEnd = email.html.lastIndexOf("</table>");
   if (headerEnd < 0 || tableEnd <= headerEnd) throw new Error("Unsupported draft layout.");
   const html = email.html.slice(0, headerEnd + 5) + summary + email.html.slice(headerEnd + 5, tableEnd) + ending + email.html.slice(tableEnd);
-  return { subject: email.subject, html, text };
+  const subject = input.savedWorkflow
+    ? `[${input.savedWorkflow.status}] ${email.subject} tasks · Excluded findings without a task: ${input.savedWorkflow.excluded}`
+    : email.subject;
+  return { subject, html, text };
 }

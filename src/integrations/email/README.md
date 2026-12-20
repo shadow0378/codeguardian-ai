@@ -26,11 +26,11 @@ notepad.exe ".\.omega\email\preview-$runId.txt"
 
 Select the exact `workflowRunId` from the dashboard, **not** an Omega ID, path, checkpoint ID or `:morning` callback ID. This command reads only the trusted `runs/<id>/checkpoint.json` publication from the repository root. It verifies the saved run, report, metrics and draft against the checkpoint. Missing, unsafe, incomplete or inconsistent evidence fails without falling back to synthetic data. It does not run the agents, resume work, write history, alter receipts or create delivery claims.
 
-Both formats identify the evidence as a saved offline/synthetic or live workflow. Even for a saved live workflow, preview is local only. Compare the run ID, generated time, findings, verified and unresolved counts with the same dashboard run. The briefing uses elapsed time to checkpoint, as at dispatch. A saved preview does not load `.env` or insert a current `DASHBOARD_URL` into historical evidence. Treat previews as private report content. Repeating a successful preview replaces the two local files for that ID. No command here sends a finalized report.
+Both formats identify the evidence as a saved offline/synthetic or live workflow. Even for a saved live workflow, preview is local only. Compare the run ID, generated time, findings, verified and unresolved counts with the same dashboard run. The briefing uses elapsed time to checkpoint, as at dispatch. A saved preview does not load `.env` or insert a current `DASHBOARD_URL` into historical evidence. Treat previews as private report content. Repeating a successful preview replaces the two local files for that ID. Previewing never submits mail. The returned `previewId` identifies the exact checkpoint and composed message for a separate operator decision.
 
 ### Offline SMTP preflight
 
-Configure locally, never in a tracked file or a shell command containing a secret. `validate`, fixture preview, `verify` and `test` load `.env` from the working directory if present (existing process environment wins). Status and saved preview do not. Use a fresh PowerShell session without unexpected environment overrides:
+Configure locally, never in a tracked file or a shell command containing a secret. `validate`, fixture preview, `verify`, `test` and `send-report` load `.env` from the working directory if present (existing process environment wins). Status and saved preview do not. Use a fresh PowerShell session without unexpected environment overrides:
 
 ```powershell
 if (-not (Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Destination .env }
@@ -91,6 +91,40 @@ For a real workflow run (read-only, no SMTP):
 $runId = Read-Host 'Workflow run ID'
 npm.cmd run email:status -- --run-id $runId
 ```
+
+### Controlled delivery of a finalized live report
+
+Use the same trusted checkout, `runs/` and `.omega/email/` as the original workflow. Only a **live**, finalized report with an original `disabled` receipt is eligible. Offline runs remain preview-only. A completed partial workflow is eligible: review its status, exclusions, unresolved tasks and verified candidates separately. The excluded count covers distinct findings withheld from planning with no task, not duplicate decisions for an existing task. No candidate is claimed to be applied.
+
+**Offline review** (no SMTP, no `.env` loading):
+
+```powershell
+$runId = Read-Host 'Logical workflow run ID'
+node --import tsx src/workflow/cli.ts status $runId
+if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect run.' }
+$review = node --import tsx src/integrations/email/cli.ts preview --run-id $runId | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $review.status -ne 'preview' -or -not $review.previewId) { throw 'Preview failed.' }
+Start-Process -FilePath $review.path
+notepad.exe $review.textPath
+npm.cmd run email:status -- --run-id $runId
+```
+
+Check `mode: live`, `stage: done`, a recorded `endedAt`, `delivery: disabled`, and `not_found` in the correct digest store. Review both formats and obtain authorization for this report and exactly one configured `EMAIL_TO`. The preview-only banner is not sent. This path re-renders the validated checkpoint, never reads HTML back from the preview files, and omits the current `DASHBOARD_URL`. A changed checkpoint or rendered message requires a fresh review. The preview ID is a content check, not a grant.
+
+**Live send — separate explicit approval required.** Keep `.env` disabled and use a private, fresh PowerShell session with no existing approval overrides. Enter the independently approved bare mailbox exactly as configured, not a list. `EMAIL_APPROVED_RECIPIENT` is read from the operator process **before** `.env` is loaded; do not persist it in any file. Do not pass a mailbox or credentials in CLI arguments.
+
+```powershell
+try {
+    $env:EMAIL_APPROVED_RECIPIENT = Read-Host 'Approved recipient for this reviewed report'
+    $env:EMAIL_ENABLED = 'true'
+    node --import tsx src/integrations/email/cli.ts send-report --run-id $runId --confirm-send $review.previewId
+} finally {
+    Remove-Item Env:EMAIL_ENABLED, Env:EMAIL_APPROVED_RECIPIENT -ErrorAction SilentlyContinue
+}
+npm.cmd run email:status -- --run-id $runId
+```
+
+After submission inspect status, **do not rerun the send command**. The existing `digest` claim is shared with workflow delivery, not the test namespace. A prior workflow handoff blocks delivery even if its claim is missing. A prior accepted digest returns `duplicate`; other existing claims also block submission. `accepted` is not inbox confirmation. The API continues to show the original workflow receipt (for example `disabled`) alongside the independent `digest.status` (for example `accepted`). Never edit workflow history or clear a claim to make those fields agree.
 
 ## Existing workflow integration and trusted host usage
 
