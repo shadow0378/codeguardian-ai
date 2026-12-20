@@ -28,6 +28,12 @@ export function isDigest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
+// Preserve the original UTF-16 code-unit order for canonical hex digests, independent of locale.
+export function compareDigests(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
 export function uniqueDigests(values: unknown): values is string[] {
   return Array.isArray(values) && values.length <= 10_000 && new Set(values).size === values.length &&
     Array.from(values).every(isDigest);
@@ -54,7 +60,7 @@ export function prepareComparison(target: ProjectTarget, policy: HostPolicy) {
       !uniqueDigests(testIds) || !testIds.length || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
     throw new TypeError("Invalid trusted project policy.");
   }
-  const inventory = Object.freeze([...testIds].sort());
+  const inventory = Object.freeze([...testIds].sort(compareDigests));
   const policyDigest = sha256(JSON.stringify(["clean-pair-v1", checks, dependencyDigest, definitionsDigest, inventory, timeoutMs]));
   const binding: ProjectBinding = Object.freeze({ ...identity, environmentDigest, dependencyDigest, definitionsDigest,
     checks, policyDigest });

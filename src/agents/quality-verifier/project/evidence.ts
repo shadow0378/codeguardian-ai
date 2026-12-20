@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { VerificationResult } from "../../../types.js";
-import { isDigest, uniqueDigests, type ProjectBinding } from "./policy.js";
+import { compareDigests, isDigest, uniqueDigests, type ProjectBinding } from "./policy.js";
 
 export interface ExecutionRequest {
   readonly binding: ProjectBinding;
@@ -60,13 +60,13 @@ export function validateExecution(expected: ExecutionRequest, inventory: readonl
     counts[test.status]++;
     results.push({ id: test.id, status: test.status });
   }
-  results.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  results.sort((a, b) => compareDigests(a.id, b.id));
   if (results.some((test, index) => test.id !== inventory[index])) return { problem: "TEST_INVENTORY_CHANGED" };
   if (regression.exitCode !== (counts.failed ? 1 : 0)) return invalid;
   if (!isDeepStrictEqual(reply, { request, status, startedAt, endedAt,
     compilation: { exitCode: compilation.exitCode, diagnostics: [...diagnostics] },
     regression: { exitCode: regression.exitCode, tests: tests.map(({ id, status }) => ({ id, status })) } })) return invalid;
-  const evidence = { startedAt, endedAt, counts, compilation: { exitCode: compilation.exitCode, diagnostics: [...diagnostics].sort() },
+  const evidence = { startedAt, endedAt, counts, compilation: { exitCode: compilation.exitCode, diagnostics: [...diagnostics].sort(compareDigests) },
     regression: { exitCode: regression.exitCode, tests: results } };
   return counts.skipped ? { evidence, problem: "SKIPPED_TESTS" } : { evidence };
 }
