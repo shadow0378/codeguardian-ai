@@ -6,6 +6,7 @@ import type { EmailDraft, ReportChannels } from "../agents/morning-report/index.
 import type { ScanEvidence } from "../agents/repository-scanner/index.js";
 import type { PlanningDecision } from "../agents/task-planner/index.js";
 import type { SonarOptions } from "../integrations/sonarqube/client.js";
+import type { RevisionHost } from "./authorization.js";
 import type { Dependencies as EmailDependencies } from "../integrations/email/delivery.js";
 
 export const agents = {
@@ -57,8 +58,8 @@ export type WorkflowOptions = {
   /** Notified only after a step and its native Omega checkpoint are safe on disk. */
   readonly onCheckpoint?: (stage: Stage, runId: string) => void | Promise<void>;
 } & (
-  | { readonly mode: "live"; readonly transport?: never }
-  | { readonly mode: "offline"; readonly transport: NonNullable<SonarOptions["transport"]> }
+  | { readonly mode: "live"; readonly transport?: never; readonly revisionHost?: never }
+  | { readonly mode: "offline"; readonly transport: NonNullable<SonarOptions["transport"]>; readonly revisionHost?: RevisionHost }
 );
 
 export interface ArtifactRef {
@@ -68,6 +69,8 @@ export interface ArtifactRef {
   readonly baseHash: string;
   readonly patchRef: string;
   readonly requireSonar: boolean;
+  /** Comparison only: reviewed scan, attempt, baseline and test policy. */
+  readonly bindingHash?: string;
 }
 
 export interface RunLog {
@@ -100,6 +103,7 @@ export interface RunState {
   /** A tool may finish just before Omega records the superstep. Replay the receipt, not the agent. */
   receipt?: { stage: Stage; done: boolean };
   evidence?: ScanEvidence;
+  scanBindings?: Record<string, string>;
   exclusions: PlanningDecision[];
   artifacts: ArtifactRef[];
   logs: RunLog[];

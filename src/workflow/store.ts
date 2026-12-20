@@ -37,10 +37,13 @@ export async function atomic(path: string, text: string) {
   }
 }
 
-export async function readPrivate(path: string) {
+export async function readPrivate(path: string, maxBytes?: number) {
   const file = await lstat(path);
   if (!file.isFile() || file.isSymbolicLink() || file.nlink !== 1) throw new Error("Unsafe runtime file.");
-  return readFile(path, "utf8");
+  if (maxBytes === undefined) return readFile(path, "utf8");
+  if (file.size > maxBytes) throw new Error("Oversized runtime file.");
+  // A lossy UTF-8 replacement must never turn different patch bytes into the same digest preimage.
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readFile(path));
 }
 
 export function isRunId(id: string): boolean {

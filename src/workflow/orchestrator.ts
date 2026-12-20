@@ -6,6 +6,7 @@ import { agents, log, type RunState, type Stage, type Target, type WorkflowOptio
 import { load, save, statusOf, withRun, writeViews } from "./store.js";
 import { deliver } from "./reporting.js";
 import { checkArtifacts } from "./artifacts.js";
+import { checkIsolation } from "./revision.js";
 
 const nodes = Object.keys(agents) as Stage[];
 const maxPasses = 300;
@@ -129,6 +130,12 @@ async function execute(options: WorkflowOptions, id: string, target?: Target) {
   if ((options.mode !== "offline" && options.mode !== "live") || (options.mode === "offline") !== !!options.transport) {
     throw new Error("Invalid workflow mode or transport.");
   }
+  if (options.revisionHost) {
+    if (options.mode !== "offline" || options.authorize) throw new Error("Select one offline repair authority.");
+    const host = options.revisionHost;
+    options = { ...options, revisionHost: { ...host, policy: structuredClone(host.policy), tests: [...host.tests] } };
+    await checkIsolation(options.root, host.objectRoot);
+  }
   if (validateAgentWorkflow(graph).some(item => item.severity === "error")) throw new Error("Invalid workflow graph.");
   const initial = target && initialize(target, options, id);
   return withRun(options.root, id, !!initial, async dir => {
@@ -139,6 +146,9 @@ async function execute(options: WorkflowOptions, id: string, target?: Target) {
       // A process may have exited between publishing the final checkpoint and its dashboard/log views.
       await writeViews(dir, state);
       return statusOf(state);
+    }
+    if (!options.revisionHost && state.scanBindings && (state.stage === "repair" || state.stage === "verify")) {
+      throw new Error("Fresh revision host authorization required to resume this attempt.");
     }
     log(state, initial ? "workflow.started" : "workflow.resumed");
     await save(dir, state);
