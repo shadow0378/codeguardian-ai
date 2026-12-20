@@ -22,6 +22,21 @@ test("clean phases in different test order yield only mock evidence, never a wor
   assert.equal(result.binding.environmentDigest, policy.environmentDigest);
 });
 
+test("inventory, result IDs and diagnostic digests retain canonical hexadecimal order", async () => {
+  const { target, policy } = fixture();
+  const expected = ["10".padEnd(64, "f"), "2".padEnd(64, "a"), "9".repeat(64), "a".repeat(64)];
+  const testIds = [...expected].reverse();
+  const result = await runMockComparison(target, { ...policy, testIds }, async request => ({
+    ...completed(request),
+    compilation: { exitCode: 2, diagnostics: testIds },
+    regression: { exitCode: 0, tests: testIds.map(id => ({ id, status: "passed" as const })) }
+  }));
+  assert.equal(result.outcome, "rejected");
+  assert.equal(result.reason, "BASELINE_FAILURE");
+  assert.deepEqual(result.baseline?.regression.tests.map(test => test.id), expected);
+  assert.deepEqual(result.candidate?.compilation.diagnostics, expected);
+});
+
 for (const [before, after, expected] of [
   [undefined, "first", "REGRESSION"], ["first", "second", "REGRESSION"],
   ["first", "first", "BASELINE_FAILURE"], ["first", undefined, "BASELINE_IMPROVED"],
