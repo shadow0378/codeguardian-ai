@@ -33,15 +33,29 @@ function retryDelay(header: string | null, attempt: number): number {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 200 * 2 ** (attempt - 1);
 }
 
+function readConfiguration(env: NodeJS.ProcessEnv) {
+  const token = env.SONAR_TOKEN?.trim() ?? "";
+  const project = env.SONAR_PROJECT_KEY?.trim() ?? "";
+  const organization = env.SONAR_ORGANIZATION?.trim() ?? "";
+  const errors: string[] = [];
+  if (!token) errors.push("SONAR_TOKEN is required.");
+  else if (/\s/.test(token)) errors.push("SONAR_TOKEN must not contain whitespace.");
+  if (!project) errors.push("SONAR_PROJECT_KEY is required.");
+  else if (!/^[\w.:-]+$/.test(project)) errors.push("SONAR_PROJECT_KEY allows only A-Z, a-z, 0-9, _, ., : and -.");
+  if (!organization) errors.push("SONAR_ORGANIZATION is required.");
+  else if (!/^[\w.-]+$/.test(organization)) errors.push("SONAR_ORGANIZATION allows only A-Z, a-z, 0-9, _, . and -.");
+  if (errors.length) throw new ScanError("CONFIGURATION", errors.join(" "));
+  return { token, project, organization };
+}
+
+/** Validate local syntax only. Never return credentials to a configuration-check caller. */
+export function validateSonarConfiguration(env: NodeJS.ProcessEnv): void {
+  readConfiguration(env);
+}
+
 function connection(options: RequestOptions) {
   const { env, fetch: send, timeoutMs = 10_000 } = options.transport ?? { env: process.env, fetch };
-  const token = env.SONAR_TOKEN?.trim() ?? "";
-  const project = env.SONAR_PROJECT_KEY?.trim();
-  const organization = env.SONAR_ORGANIZATION?.trim();
-  if (!token || /\s/.test(token) || !project || !organization ||
-      !/^[\w.:-]+$/.test(project) || !/^[\w.-]+$/.test(organization)) {
-    throw new ScanError("CONFIGURATION", "Check SONAR_TOKEN, SONAR_PROJECT_KEY and SONAR_ORGANIZATION.");
-  }
+  const { token, project, organization } = readConfiguration(env);
 
   async function get(path: string, params: Record<string, string>) {
     const url = new URL(path, "https://sonarcloud.io");

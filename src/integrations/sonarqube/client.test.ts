@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readSonarAnalysis, type SonarOptions } from "./client.js";
-import { mapFinding } from "./findings.js";
+import { readSonarAnalysis, validateSonarConfiguration, type SonarOptions } from "./client.js";
+import { mapFinding, ScanError } from "./findings.js";
 import { analysis, branch, branches, bug, history, offline, organization, page, project, run, smell } from "./fixtures/analysis.js";
 
 function read(options: SonarOptions) {
@@ -88,16 +88,45 @@ test("does not fall back to main and discards results if a new analysis arrived 
   await assert.rejects(read(offline(branches, history, page([bug]), branches, changed)), { code: "ANALYSIS_CHANGED" });
 });
 
-test("missing configuration and invalid scope cannot send an HTTP request", async () => {
-  for (const key of ["SONAR_TOKEN", "SONAR_ORGANIZATION", "SONAR_PROJECT_KEY"]) {
-    const source = offline();
-    delete source.transport.env[key];
-    await assert.rejects(read(source), { code: "CONFIGURATION" });
-    assert.equal(source.calls.length, 0);
+test("offline validation accepts trimmed placeholders and returns no credentials", () => {
+  const env = {
+    SONAR_TOKEN: "  offline-placeholder\t", SONAR_PROJECT_KEY: " Team_1.app:demo-2 ", SONAR_ORGANIZATION: " Team_1.demo-2 "
+  };
+  assert.equal(validateSonarConfiguration(env), undefined);
+});
+
+test("offline validation and the client reject the same missing and malformed fields before HTTP", async () => {
+  for (const [key, invalid] of [
+    ["SONAR_TOKEN", "internal space"], ["SONAR_PROJECT_KEY", "project,other"], ["SONAR_ORGANIZATION", "org:other"]
+  ]) {
+    for (const value of [undefined, "", " \t ", invalid]) {
+      const source = offline();
+      if (value === undefined) delete source.transport.env[key];
+      else source.transport.env[key] = value;
+      const expected = { code: "CONFIGURATION", retryable: false, message: new RegExp(key) };
+      assert.throws(() => validateSonarConfiguration(source.transport.env), expected);
+      await assert.rejects(read(source), expected);
+      assert.equal(source.calls.length, 0);
+    }
   }
+});
+
+test("configuration errors name all invalid fields without copying values or headers", () => {
+  const env = {
+    SONAR_TOKEN: "Authorization: Bearer private-marker", SONAR_PROJECT_KEY: "private-project/other",
+    SONAR_ORGANIZATION: "private-org,other"
+  };
+  assert.throws(() => validateSonarConfiguration(env), error => {
+    assert.ok(error instanceof ScanError);
+    for (const key of Object.keys(env)) assert.ok(error.message.includes(key));
+    assert.doesNotMatch(JSON.stringify(error), /private-|authorization|bearer/i);
+    return true;
+  });
+});
+
+test("an invalid commit fails before configuration validation or HTTP", async () => {
   const source = offline();
   source.transport.env.SONAR_PROJECT_KEY = "project,other";
-  await assert.rejects(read(source), { code: "CONFIGURATION" });
   await assert.rejects(readSonarAnalysis("short", source), { code: "INVALID_INPUT" });
   assert.equal(source.calls.length, 0);
 });

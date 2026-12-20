@@ -19,9 +19,42 @@ node --import tsx src/workflow/cli.ts status $id
 ```
 
 `offline` and `interrupt` use only a named synthetic TypeScript snapshot and a fixture HTTP transport.
-Time, events, diff creation and verification are real. For a live, read-only run, confirm that `origin`
-is `shadow0378/codeguardian-ai` and the following key still matches Project Information in the EU
-SonarQube organization. Use a short-lived token with project Browse access at the private prompt.
+Time, events, diff creation and verification are real. Neither demo is needed to check configuration.
+
+### Check SonarQube configuration offline
+
+The scanner and the live workflow shown below read the backend **process environment**. They do not
+load `.env` automatically. Never put credentials in CLI arguments, the frontend or the tracked template.
+The client trims surrounding whitespace from all three required values.
+
+| Variable | Expected format |
+| --- | --- |
+| `SONAR_TOKEN` | Nonempty token with no internal whitespace. For live reads, use a short-lived token with project Browse access. |
+| `SONAR_PROJECT_KEY` | Project key: ASCII letters, digits, `_`, `.`, `:` or `-`. |
+| `SONAR_ORGANIZATION` | Organization key: ASCII letters, digits, `_`, `.` or `-` (no colon). |
+
+Try this in a disposable PowerShell session from the repository root, then close that session. The
+examples are deliberately fake. With a privately configured environment, run just the `node` command.
+
+```powershell
+$env:SONAR_TOKEN = 'offline-placeholder'
+$env:SONAR_PROJECT_KEY = 'example_project'
+$env:SONAR_ORGANIZATION = 'example-org'
+node --import tsx src/agents/repository-scanner/cli.ts --check-config
+```
+
+`--check-config` takes no other arguments. Exit 0 means the formats are valid; exit 1 reports missing
+or malformed settings by name, without their values. It makes no requests and starts no scan, workflow
+or repair. It cannot establish authentication, permissions, project identity, region or analysis state.
+
+### Later, after approval: read the existing `main` analysis
+
+Confirm manually that `origin` is `shadow0378/codeguardian-ai`, the organization and project keys below
+match Project Information, and the project is hosted in the EU (`https://sonarcloud.io`, the only
+supported origin). Confirm a completed **branch** analysis for `main`; the scanner does not start an
+analysis, fall back to another branch or query pull requests. Use the exact branch name and independently
+resolve its expected full Git SHA (40 or 64 hex digits; this repository uses 40). Both the Git lookup
+and the scan below require network access. Keep the terminal private: stderr includes finding evidence.
 
 ```powershell
 $remote = git ls-remote --exit-code --heads origin refs/heads/main
@@ -32,12 +65,32 @@ $env:SONAR_PROJECT_KEY = 'shadow0378_codeguardian-ai'
 $secret = Read-Host 'SonarQube Cloud token' -AsSecureString
 try {
     $env:SONAR_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
-    node --import tsx src/workflow/cli.ts live shadow0378/codeguardian-ai main $sha
+    node --import tsx src/agents/repository-scanner/cli.ts --check-config
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid SonarQube configuration.' }
+    node --import tsx src/agents/repository-scanner/cli.ts main $sha
 } finally {
     Remove-Item Env:SONAR_TOKEN -ErrorAction SilentlyContinue
     $secret.Dispose()
 }
 ```
+
+The standalone scanner returns JSON on stdout and does not persist a workflow. Exit 0 means a verified
+revision, including a scan with zero findings. Exit 2 means a missing analysis SHA: findings remain
+unverified and are withheld from repair. Exit 1 includes a stale SHA or other scan failure.
+
+### Later, with separate approval: persist a read-only live workflow
+
+Use a private, non-synchronized checkout for the CLI's `runs/` directory, or use the trusted host's
+`root` option below. The CLI has no storage override. After reviewing the standalone result, repeat
+the live procedure above, replacing **only** the final scanner command inside `try` with:
+
+```powershell
+node --import tsx src/workflow/cli.ts live shadow0378/codeguardian-ai main $sha
+```
+
+This reads SonarQube again and persists the report under the printed logical run ID. The command grants
+neither repair nor email delivery. Unsupported findings or eligible tasks waiting for independent
+repair authorization can produce a partial report. A branch scan cannot verify a candidate patch.
 
 Use `status <run-id>` and `resume <run-id>` for an interrupted live run too. Re-supply the same environment
 if the scan itself was interrupted. Never substitute the analyzed SHA for the expected SHA. The CLI does
