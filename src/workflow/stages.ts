@@ -6,7 +6,9 @@ import { createTaskPlanner, type PlanningReport } from "../agents/task-planner/i
 import { createCodeRepairAgent } from "../agents/code-repair/index.js";
 import { createQualityVerifier } from "../agents/quality-verifier/index.js";
 import { ScanError } from "../integrations/sonarqube/findings.js";
+import { parseIntObjective } from "../agents/parse-int-policy.js";
 import { loadPatch, persistPatch } from "./artifacts.js";
+import { authorizeRevision, scanBinding } from "./authorization.js";
 import { privateText } from "./store.js";
 import { generateReport } from "./reporting.js";
 import { bounded, deadline } from "./limits.js";
@@ -78,6 +80,13 @@ async function plan(state: RunState, options: WorkflowOptions, signal: AbortSign
     state.status = "partial";
   } else {
     state.checkpoint.tasks = [...tasks];
+    if (options.revisionHost) {
+      state.scanBindings = {};
+      for (const task of tasks) {
+        const digest = scanBinding({ run, task }, evidence);
+        if (digest) state.scanBindings[task.taskId] = digest;
+      }
+    }
   }
   delete state.evidence;
   nextTask(state);
@@ -87,11 +96,29 @@ async function attempt(state: RunState, options: WorkflowOptions, dir: string, s
   const cp = state.checkpoint;
   const task = cp.tasks[state.cursor];
   const input = { run: cp.run, task };
-  const { workspace, tests, requireSonar = false } = await grantFor(options, input, signal);
+  const previous = cp.repairs.at(-1);
+  const ref = state.artifacts.at(-1);
+  const candidate = state.stage === "verify" && previous?.outcome.status === "succeeded" ? previous.outcome.change : undefined;
+  if (state.stage === "verify" && (!candidate || !ref || previous?.taskId !== task.taskId || previous.retryCount !== task.retryCount)) {
+    throw new StageError("INVALID_ARTIFACT", "No matching candidate for this attempt.");
+  }
+
+  const revision = options.revisionHost && await authorizeRevision(options.revisionHost, input, state.branch,
+    state.scanBindings?.[task.taskId], candidate, signal);
+  // No fallback to a generic workspace, the CLI demo or an evidence field on a legacy grant.
+  if (!revision && (options.revisionHost || state.scanBindings || task.objective === parseIntObjective)) {
+    throw new StageError("AUTHORIZATION_REQUIRED", "A fresh reviewed revision grant is required.");
+  }
+  const { workspace, tests, requireSonar = false } = revision ?? await grantFor(options, input, signal);
+  const offlineFixtureEvidence = revision?.offlineFixtureEvidence;
+  const checkLease = () => {
+    if (revision && !revision.current()) throw new StageError("AUTHORIZATION_REQUIRED", "The revision grant expired.");
+  };
   const timeoutMs = options.stageTimeoutMs ?? 60_000;
   if (state.stage === "repair") {
-    const repair = createCodeRepairAgent({ workspace, onEvent, timeoutMs });
+    const repair = createCodeRepairAgent({ workspace, offlineFixtureEvidence, onEvent, timeoutMs });
     const result = await repair(input, signal);
+    checkLease();
     if (result.outcome.status === "failed") {
       cp.repairs.push(result);
       const { error } = result.outcome;
@@ -106,23 +133,24 @@ async function attempt(state: RunState, options: WorkflowOptions, dir: string, s
     }
     const { change } = result.outcome;
     const patch = repair.resolvePatch(change.patchRef);
-    state.artifacts.push(await persistPatch(dir, input, workspace.baseHash, change, patch, requireSonar));
+    const artifact = await persistPatch(dir, input, workspace.baseHash, change, patch, requireSonar);
+    state.artifacts.push(revision ? { ...artifact, bindingHash: revision.bindingHash } : artifact);
     cp.repairs.push(result);
     state.stage = "verify";
     return;
   }
 
-  const result = cp.repairs.at(-1);
-  const ref = state.artifacts.at(-1);
-  if (!result || result.outcome.status !== "succeeded" || !ref || ref.baseHash !== workspace.baseHash) {
-    throw new StageError("INVALID_ARTIFACT", "No matching candidate and trusted baseline for this attempt.");
+  if (!candidate || !ref || ref.baseHash !== workspace.baseHash || ref.bindingHash !== revision?.bindingHash ||
+      (revision && requireSonar !== ref.requireSonar)) {
+    throw new StageError("INVALID_ARTIFACT", "Candidate baseline or verification policy does not match this attempt.");
   }
-  const candidate = result.outcome.change;
   const patch = await loadPatch(dir, input, candidate, ref);
-  const verify = createQualityVerifier({ workspace, tests, candidate, onEvent, timeoutMs,
+  checkLease();
+  const verify = createQualityVerifier({ workspace, tests, candidate, offlineFixtureEvidence, onEvent, timeoutMs,
     requireSonar: requireSonar || ref.requireSonar,
     resolvePatch: key => key === ref.patchRef ? patch : undefined });
   const verification = await verify({ ...input, change: candidate }, signal);
+  checkLease();
   cp.verifications.push(verification);
   for (const check of verification.checks) {
     const durationMs = JSON.parse(check.details ?? "{}").durationMs;

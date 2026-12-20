@@ -117,6 +117,91 @@ invalid invocation. Ctrl+C requests cancellation and a final report; `resume` do
   access only to its own in-memory example. No Windows sandbox policy is relaxed. Use an isolated Docker or
   remote executor for trusted shell tests. A required candidate Sonar check remains blocking if unavailable.
 
+### Phase 7C: reviewed offline revision host
+
+`WorkflowOptions.revisionHost` is an opt-in alternative to `authorize`, not a CLI flag. It accepts **only**
+offline S7773 fixtures. There is no fallback to the demo, live mode, a working tree or generic grants.
+The host supplies two existing, canonical, exclusive local directories outside the checkout: `options.root`
+for new private workflow runs and `revisionHost.objectRoot` for a separate, read-only loose Git object
+store. Neither may contain the other. Never point either at a shared directory or original run evidence.
+The host is responsible for mapping its independently approved repository to that store and for preventing
+concurrent untrusted writers. See [the fixture host](tests/revision-fixture.ts), not a production approver.
+
+1. Configure `RevisionHost` with the exact repository, object root, a nonempty trusted test suite and
+   `RevisionPolicy { suiteHash, requireSonar }`. The lowercase SHA-256 names the host's versioned test
+   manifest; the trusted registry must change it whenever the tests or their semantics change. JavaScript
+   closures cannot be authenticated from a checkpoint. No commands or test functions come from tasks.
+2. `approve(request, signal)` returns `undefined` or an explicit `RevisionApproval` for **one** stage.
+   Independently review the full `TaskInput`, including repository, full commit, run, task, zero-based
+   attempt, objective, issue, path and line. For verification also review the exact `RepairCandidate`.
+   Compare against external scope, never just echo the request. Return that scope, the fresh challenge,
+   `approved: true`, `expiresAt` (Unix milliseconds, at most 60 seconds ahead), the independently reviewed
+   `ScanEvidence`, SHA-256 `baseHash` of original file bytes and the same policy. The scanner comparison
+   digest pins the verified branch, revision, analysis time, source key, rule, issue and canonical task.
+   Neither a correct digest, an earlier approval nor a successful scan authorizes any operation.
+3. Each stage reads only the named commit, its path of trees and one regular `100644` blob, verifying
+   Git object headers and SHA-1/SHA-256 IDs plus the approved file SHA-256. No worktree, Git configuration,
+   packed/alternate objects, filters, refs, submodules or lazy fetching. Maximum 16 components, 256 KiB per
+   compressed/inflated object and 128 KiB of source. Existing path, link, text and sensitive-source rules
+   still apply. The workspace is a fresh in-memory file; only the bounded diff is stored in the private
+   run. Agent 4 reconstructs the candidate separately and independently checks the exact edit.
+4. `scanBindings` and `ArtifactRef.bindingHash` are comparison digests, **not** capabilities. The latter
+   also pins attempt, source digest, suite version/count and Sonar requirement. No approval, nonce,
+   expiry, test code or host path is checkpointed. After interruption, reattach a fresh host to resume an
+   outstanding attempt. Missing host or corrupt patch stops recovery before work; a denied stage follows
+   the existing waiting/unresolved path. A completed repair is not rerun to replace a missing artifact.
+   Completed workflows are idempotent, not a way to reopen a denied task.
+
+A successful fixture verdict covers one file and the supplied fixture tests only. **No project-wide
+regression result or candidate SonarQube analysis is available.** `requireSonar: true` remains blocking.
+
+### Phase 7D handoff for Monish — contract only, not implemented
+
+Supply a trusted host capability to Agent 4, **not** a sixth Omega agent or a tool input. The future call
+site is [the verifier](../agents/quality-verifier/agent.ts) after identity, file scope, baseline, patch,
+expected edit and formatting checks, before a final verification verdict. The executor owns the approved
+repository mapping, immutable project materializer, isolated runner and fixed test manifest. None of these
+are request fields. The following is the proposed complete TypeScript boundary:
+
+```ts
+import type { ExecutionError, RunContext, TaskAttempt } from "../types.js";
+import type { VerificationInput } from "../agents/quality-verifier/index.js";
+import type { RevisionPolicy } from "./index.js";
+
+type ProjectRequest = {
+  readonly input: VerificationInput; // { run, task, change }; change is the exact RepairCandidate
+  readonly patch: string;            // private, validated unified diff, never a shell argument
+  readonly baseHash: string;         // SHA-256 of approved blob bytes
+  readonly candidateHash: string;    // SHA-256 of Agent 4's independently reconstructed bytes
+  readonly bindingHash: string;      // revalidated ArtifactRef.bindingHash
+  readonly policy: RevisionPolicy;
+};
+type ProjectIdentity = Pick<RunContext, "repository" | "baseCommit" | "workflowRunId"> & TaskAttempt &
+  Pick<ProjectRequest, "baseHash" | "candidateHash" | "bindingHash"> & {
+    readonly filePath: string; readonly patchRef: string; readonly suiteHash: string;
+  };
+type Measurement = {
+  readonly exitCode: number; readonly durationMs: number; readonly failureIds: readonly string[];
+};
+type Comparison = { readonly baseline: Measurement; readonly candidate: Measurement };
+type ProjectResult = ProjectIdentity & (
+  | { readonly status: "measured"; readonly typecheck: Comparison; readonly tests: Comparison }
+  | { readonly status: "unavailable"; readonly error: ExecutionError }
+);
+type VerifyProject = (request: ProjectRequest, signal: AbortSignal) => Promise<ProjectResult>;
+```
+
+Check all identity fields against the current approved attempt. `patchRef` is `patch:sha256:` plus
+SHA-256 of the UTF-8 JSON array `[workflowRunId, taskId, retryCount, baseCommit, baseHash, patch]`.
+Independently materialize the same commit twice, apply just the approved diff to one disposable copy,
+check both file digests and run identical trusted checks in isolation. Never treat a project checkout,
+scan, measurement or prior approval as authority. Return only bounded, sanitized failure IDs, not logs,
+source, environment or secrets. A measured pair is evidence, not a pass. Agent 4 must reject mismatched,
+missing, malformed, cancelled or timed-out results, nonzero candidate exits and unresolved failures;
+distinguish added failures from baseline failures. Map results into existing `VerificationResult.checks`
+and `outcome`, preserving mandatory checks and the independent Sonar gate. No automatic retry, promotion,
+repository write or new reporting channel follows from this interface.
+
 ### Email authorization
 
 SMTP is opt-in and independent of repair authority. A trusted host can supply `email: { approve }` to

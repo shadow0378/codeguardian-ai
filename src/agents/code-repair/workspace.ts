@@ -59,39 +59,50 @@ export function fileWorkspace(root: string, input: TaskInput, baseHash: string):
     authorised: structuredClone(input), baseHash,
     async read(signal) {
       checkPath(path);
-      if (!isAbsolute(root) || resolve(root) !== root) unsafe();
-      checkEntry(await lstat(root), false);
-      let target = await realpath(root);
-      const parts = path.split("/");
-      const filename = parts.pop()!;
-      for (const part of parts) {
-        signal.throwIfAborted();
-        target = join(target, part);
-        checkEntry(await lstat(target), false);
-      }
-      target = join(target, filename);
-      const entry = await lstat(target);
-      checkEntry(entry, true);
-      if (!entry.isFile() || await realpath(target) !== target) unsafe();
-      signal.throwIfAborted();
-      const handle = await open(target, "r");
-      try {
-        const opened = await handle.stat();
-        if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino || opened.nlink !== 1) unsafe();
-        const bytes = Buffer.alloc(maxBytes + 1);
-        let size = 0;
-        while (size < bytes.length) {
-          signal.throwIfAborted();
-          const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
-          if (!bytesRead) break;
-          size += bytesRead;
-        }
-        return bytes.subarray(0, size);
-      } finally {
-        await handle.close();
-      }
+      return readBounded(root, path, maxBytes, signal);
     }
   };
+}
+
+// No general-purpose path capability: only a validated path above or a full Git object ID.
+export function readLooseObject(root: string, id: string, signal: AbortSignal) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id)) unsafe();
+  return readBounded(root, `${id.slice(0, 2)}/${id.slice(2)}`, 256 * 1024, signal, true);
+}
+
+async function readBounded(root: string, path: string, limit: number, signal: AbortSignal, canonicalRoot = false) {
+  if (!isAbsolute(root) || resolve(root) !== root) unsafe();
+  checkEntry(await lstat(root), false);
+  let target = await realpath(root);
+  if (canonicalRoot && target !== root) unsafe();
+  const parts = path.split("/");
+  const filename = parts.pop()!;
+  for (const part of parts) {
+    signal.throwIfAborted();
+    target = join(target, part);
+    checkEntry(await lstat(target), false);
+  }
+  target = join(target, filename);
+  const entry = await lstat(target);
+  checkEntry(entry, true);
+  if (!entry.isFile() || await realpath(target) !== target) unsafe();
+  signal.throwIfAborted();
+  const handle = await open(target, "r");
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== entry.dev || opened.ino !== entry.ino || opened.nlink !== 1) unsafe();
+    const bytes = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      signal.throwIfAborted();
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    return bytes.subarray(0, size);
+  } finally {
+    await handle.close();
+  }
 }
 
 export function decodeSnapshot(bytes: Uint8Array, baseHash: string): string {
