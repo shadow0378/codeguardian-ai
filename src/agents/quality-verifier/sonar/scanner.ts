@@ -13,7 +13,7 @@ const properties = Object.freeze({
   "sonar.sourceEncoding": "UTF-8"
 } as const);
 const main = Object.freeze({ kind: "branch", id: "main" } as const);
-const profile = Object.freeze({ kind: "offline-cloud-scanner/v1", subscription: "Free", method: "Manual, JS/TS & Web",
+export const profile = Object.freeze({ kind: "offline-cloud-scanner/v1", subscription: "Free", method: "Manual, JS/TS & Web",
   automatic: false, context: main, scope: "overall", properties } as const);
 
 /** Independently reviewed toolchain and effective settings (profile, rules, exclusions and gate). */

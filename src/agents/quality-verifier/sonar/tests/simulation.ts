@@ -12,7 +12,7 @@ import { prepareScannerPair, verificationDestination } from "../scanner.js";
 import { fixture } from "./fixtures.js";
 
 // Test-only clock: advance logical time without sleeping, including during a hung response.
-class Clock implements MockClock {
+export class Clock implements MockClock {
   private readonly alarms = new Map<AbortController, number>();
   constructor(public time: number) {}
   now() { return this.time; }

@@ -30,20 +30,26 @@ interface Session {
   baseline?: { analysisId: string; previousAnalysisId: string | null };
 }
 
-function matchesSnapshot(session: Session, command: Extract<MockCommand, { action: "retrieve" }>,
-                         reply: Evidence, now: number) {
-  if (!fields(reply, "operationDigest", "status", "analysis", "snapshot")) return false;
-  const { snapshot, analysis } = reply;
-  const { phase, taskId, analysisId } = command;
+export function matchesRead(snapshot: MockMainSnapshot, command: Extract<MockCommand, { action: "retrieve" }>,
+                            inputDigest: string, matches: 0 | 1, completedAt: string, now: number) {
+  const { taskId, analysisId } = command;
   if (!fields(snapshot, "kind", "inputDigest", "scannerTaskId", "previousAnalysisId", "headBeforeRead", "headAfterRead",
       "issuesAnalysisId", "gateAnalysisId", "scope", "targetMatches", "capturedAt") ||
-      snapshot.kind !== "mock-main-snapshot/v1" || snapshot.inputDigest !== session.pair[phase].digest ||
+      snapshot.kind !== "mock-main-snapshot/v1" || snapshot.inputDigest !== inputDigest ||
       snapshot.scannerTaskId !== taskId || snapshot.headBeforeRead !== analysisId || snapshot.headAfterRead !== analysisId ||
       snapshot.issuesAnalysisId !== analysisId || snapshot.gateAnalysisId !== analysisId ||
-      snapshot.scope !== "overall" || snapshot.targetMatches !== 1 || !timestamp(snapshot.capturedAt) ||
-      !timestamp(analysis.completedAt) || snapshot.capturedAt < analysis.completedAt ||
+      snapshot.scope !== "overall" || snapshot.targetMatches !== matches || !timestamp(snapshot.capturedAt) ||
+      !timestamp(completedAt) || snapshot.capturedAt < completedAt ||
       !Number.isSafeInteger(now) || Date.parse(snapshot.capturedAt) > now) return false;
-  const previous = snapshot.previousAnalysisId;
+  return true;
+}
+
+function matchesSnapshot(session: Session, command: Extract<MockCommand, { action: "retrieve" }>,
+                         reply: Evidence, now: number) {
+  const { phase, analysisId } = command;
+  if (!fields(reply, "operationDigest", "status", "analysis", "snapshot") ||
+      !matchesRead(reply.snapshot, command, session.pair[phase].digest, 1, reply.analysis.completedAt, now)) return false;
+  const previous = reply.snapshot.previousAnalysisId;
   if (phase === "candidate") {
     const baseline = session.baseline;
     return !!baseline && previous === baseline.analysisId && analysisId !== baseline.previousAnalysisId;

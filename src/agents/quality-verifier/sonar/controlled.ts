@@ -4,7 +4,7 @@ import type { MockAcquisitionInput, MockApproval } from "./acquisition.js";
 import { fields, identifier } from "./binding.js";
 import type { MockAcquisitionResult, MockClock, MockCommand } from "./lifecycle.js";
 import { createMockScannerAcquirer, type MockScannerReply } from "./main-context.js";
-import type { ScannerPair, ScannerPins } from "./scanner.js";
+import { profile, type ScannerPair, type ScannerPins } from "./scanner.js";
 import { checkHead, readEvidence, type EvidenceTransport } from "./transport.js";
 
 type Descriptor = ScannerPair["baseline"];
@@ -12,9 +12,14 @@ type Submission = Extract<MockCommand, { action: "submit" }>;
 
 /** A fixed, private runner layout. These are not paths in the host checkout. */
 const executable = "/opt/verification/bin/sonar-scanner";
-function invocation({ phase, profile }: Descriptor) {
+export function invocation(phase: Descriptor["phase"], buildString?: string) {
+  if (phase !== "baseline" && phase !== "candidate") throw new TypeError("Invalid scanner phase");
   const root = `/isolated/${phase}`;
   const args = Object.entries(profile.properties).map(([key, value]) => `-D${key}=${value}`);
+  if (buildString !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(buildString)) throw new TypeError("Invalid operation marker");
+    args.push(`-Dsonar.buildString=${buildString}`);
+  }
   return Object.freeze({ executable, args: Object.freeze(args), shell: false, cwd: `${root}/source`,
     outputRoot: `${root}/output`, stdio: "ignore", inheritEnvironment: false, downloads: false } as const);
 }
@@ -50,17 +55,30 @@ export interface OfflineScannerHost {
   readonly transport: EvidenceTransport;
 }
 
-function measured(stage: ScannerStage, inventory: readonly string[], input: Descriptor) {
+export function stagedFiles(stage: Pick<ScannerStage, "readAll">, expectedCount: number) {
   const entries = stage.readAll();
-  if (stage.scannerDigest !== input.destination.scannerDigest || !Array.isArray(entries) ||
-      entries.length !== inventory.length) return false;
-  const files = entries.map(entry => {
+  if (!Array.isArray(entries) || entries.length !== expectedCount) throw new TypeError("Invalid scanner inventory");
+  return entries.map(entry => {
     if (!fields(entry, "kind", "links", "path", "bytes") || entry.kind !== "file" || entry.links !== 1) {
       throw new TypeError("Unsupported scanner entry");
     }
     return { path: entry.path, bytes: entry.bytes };
   });
-  return createSourceManifest(inventory, files).digest === input.manifestDigest;
+}
+
+function measured(stage: ScannerStage, inventory: readonly string[], input: Descriptor) {
+  return stage.scannerDigest === input.destination.scannerDigest &&
+    createSourceManifest(inventory, stagedFiles(stage, inventory.length)).digest === input.manifestDigest;
+}
+
+export function submittedTask(result: ScannerExit, operationDigest: string,
+                              input: Pick<Descriptor, "digest" | "destination">) {
+  if (!fields(result, "exitCode", "metadata") || result.exitCode !== 0) return;
+  const receipt = result.metadata;
+  if (receipt && fields(receipt, "operationDigest", "inputDigest", "organization", "project", "taskId") &&
+      receipt.operationDigest === operationDigest && receipt.inputDigest === input.digest &&
+      receipt.organization === input.destination.organization && receipt.project === input.destination.project &&
+      identifier(receipt.taskId)) return receipt.taskId;
 }
 
 async function launch(host: OfflineScannerHost, source: MockAcquisitionInput, command: Submission,
@@ -68,7 +86,7 @@ async function launch(host: OfflineScannerHost, source: MockAcquisitionInput, co
   const { operationDigest, phase } = command;
   const invalid = { operationDigest, status: "not-started", reason: "SCANNER_INPUT_REJECTED" } as const;
   const ambiguous = { operationDigest, status: "ambiguous" } as const;
-  const spec = invocation(input);
+  const spec = invocation(input.phase);
   let stage: ScannerStage | undefined;
   let started = false;
   try {
@@ -90,13 +108,9 @@ async function launch(host: OfflineScannerHost, source: MockAcquisitionInput, co
       started = true;
       return sealed.start(spec, Object.freeze({ SONAR_TOKEN: credential }), signal);
     });
-    if (!fields(result, "exitCode", "metadata") || result.exitCode !== 0 || !measured(sealed, inventory, input)) return ambiguous;
-    const receipt = result.metadata;
-    if (!receipt || !fields(receipt, "operationDigest", "inputDigest", "organization", "project", "taskId") ||
-        receipt.operationDigest !== operationDigest || receipt.inputDigest !== input.digest ||
-        receipt.organization !== input.destination.organization || receipt.project !== input.destination.project ||
-        !identifier(receipt.taskId) || receipt.taskId.includes(credential)) return ambiguous;
-    return { operationDigest, status: "submitted", taskId: receipt.taskId };
+    const taskId = submittedTask(result, operationDigest, input);
+    if (!taskId || taskId.includes(credential) || !measured(sealed, inventory, input)) return ambiguous;
+    return { operationDigest, status: "submitted", taskId };
   } catch {
     return started ? ambiguous : invalid;
   } finally {
