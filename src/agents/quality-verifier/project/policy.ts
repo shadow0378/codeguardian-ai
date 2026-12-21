@@ -56,13 +56,20 @@ export function prepareComparison(target: ProjectTarget, policy: HostPolicy) {
 
   const { environmentDigest, dependencyDigest, definitionsDigest, testIds, timeoutMs } = policy;
   if (!isDeepStrictEqual(policy, { environmentDigest, dependencyDigest, definitionsDigest, testIds, timeoutMs }) ||
-      !isDigest(environmentDigest) || !isDigest(dependencyDigest) || !isDigest(definitionsDigest) ||
+      !isDigest(environmentDigest)) throw new TypeError("Invalid trusted project policy.");
+  const { policyDigest, inventory } = prepareCheckPolicy({ dependencyDigest, definitionsDigest, testIds, timeoutMs });
+  const binding: ProjectBinding = Object.freeze({ ...identity, environmentDigest, dependencyDigest, definitionsDigest,
+    checks, policyDigest });
+  return { binding, inventory, timeoutMs };
+}
+
+// D2 can pin the very same check policy before there is an image or an execution pair.
+export function prepareCheckPolicy({ dependencyDigest, definitionsDigest, testIds, timeoutMs }: Omit<HostPolicy, "environmentDigest">) {
+  if (!isDigest(dependencyDigest) || !isDigest(definitionsDigest) ||
       !uniqueDigests(testIds) || !testIds.length || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
     throw new TypeError("Invalid trusted project policy.");
   }
   const inventory = Object.freeze([...testIds].sort(compareDigests));
   const policyDigest = sha256(JSON.stringify(["clean-pair-v1", checks, dependencyDigest, definitionsDigest, inventory, timeoutMs]));
-  const binding: ProjectBinding = Object.freeze({ ...identity, environmentDigest, dependencyDigest, definitionsDigest,
-    checks, policyDigest });
-  return { binding, inventory, timeoutMs };
+  return { checks, policyDigest, inventory };
 }

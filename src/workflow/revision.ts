@@ -32,7 +32,7 @@ export async function checkIsolation(root: string | undefined, objects: string) 
 
 // A deliberately small read-only subset of Git's loose object format. No checkout,
 // Git process, filters, replace refs, alternates, configuration, remote or lazy fetch.
-async function object(root: string, id: string, kind: "commit" | "tree" | "blob", signal: AbortSignal) {
+export async function readRevisionObject(root: string, id: string, kind: "commit" | "tree" | "blob", signal: AbortSignal) {
   signal.throwIfAborted();
   const data = await readLooseObject(root, id, signal);
   if (data.length > 256 * 1024) unsafe();
@@ -44,6 +44,16 @@ async function object(root: string, id: string, kind: "commit" | "tree" | "blob"
   const start = raw.indexOf(0) + 1;
   if (!start || hash !== id || !raw.subarray(0, start).equals(Buffer.from(`${kind} ${raw.length - start}\0`))) unsafe();
   return raw.subarray(start);
+}
+
+// Shared read-only plumbing, not a path or revision grant. Callers still enforce their own scope.
+export async function revisionRoot(root: string, revision: string, signal: AbortSignal) {
+  const commit = await readRevisionObject(root, revision, "commit", signal);
+  const end = commit.indexOf("\n\n");
+  const headers = commit.toString("latin1", 0, end).split("\n");
+  const tree = /^tree ([0-9a-f]+)$/.exec(headers[0]);
+  if (end < 0 || !tree || tree[1].length !== revision.length || headers.slice(1).some(h => h.startsWith("tree "))) unsafe();
+  return tree[1];
 }
 
 // Match a single exact component. Never follow a symlink, submodule or case alias.
@@ -76,17 +86,12 @@ export function revisionWorkspace(root: string, input: TaskInput, baseHash: stri
       checkPath(path);
       const parts = path.split("/");
       if (parts.length > 16) unsafe();
-      const commit = await object(root, revision, "commit", signal);
-      const end = commit.indexOf("\n\n");
-      const headers = commit.toString("latin1", 0, end).split("\n");
-      const tree = /^tree ([0-9a-f]+)$/.exec(headers[0]);
-      if (end < 0 || !tree || tree[1].length !== revision.length || headers.slice(1).some(h => h.startsWith("tree "))) unsafe();
-      let id = tree[1];
+      let id = await revisionRoot(root, revision, signal);
       for (const [index, part] of parts.entries()) {
-        const entries = await object(root, id, "tree", signal);
+        const entries = await readRevisionObject(root, id, "tree", signal);
         id = child(entries, part, revision.length / 2, index === parts.length - 1);
       }
-      const bytes = await object(root, id, "blob", signal);
+      const bytes = await readRevisionObject(root, id, "blob", signal);
       decodeSnapshot(bytes, baseHash);
       signal.throwIfAborted();
       if (!current()) unsafe();
