@@ -24,7 +24,7 @@ class Clock implements MockClock {
   }
 }
 
-export function simulation(context?: MockPlan["destination"]["context"]) {
+export function simulation(context?: MockPlan["destination"]["context"], runId?: string) {
   const { plan: template, pair } = fixture(context);
   const filePath = template.original.filePath;
   const inventory = [filePath, "README.md"];
@@ -36,10 +36,11 @@ export function simulation(context?: MockPlan["destination"]["context"]) {
   }
   const baseline = source(before);
   const candidate = source(after);
-  const { repository, baseCommit, workflowRunId, taskId, retryCount } = template.target;
+  const { repository, baseCommit, taskId, retryCount } = template.target;
+  const workflowRunId = runId ?? template.target.workflowRunId;
   const patch = `${unifiedDiff(filePath, before, after)}\n`;
   const patchRef = `patch:sha256:${sha256(JSON.stringify([workflowRunId, taskId, retryCount, baseCommit, sha256(before), patch]))}`;
-  const target = { ...template.target, patchRef, baselineDigest: baseline.manifest.digest, candidateDigest: candidate.manifest.digest };
+  const target = { ...template.target, workflowRunId, patchRef, baselineDigest: baseline.manifest.digest, candidateDigest: candidate.manifest.digest };
   const plan = { ...template, target, baselineHash: sha256(before), candidateHash: sha256(after) };
   const prepared = prepareMockBinding(plan)!;
   const binding = bindSourcePair({ repository, baseCommit, workflowRunId, taskId, retryCount, patchRef, filePath,
