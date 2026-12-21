@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { readFile, readdir } from "node:fs/promises";
+import { join, relative } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { sha256 } from "../../../code-repair/workspace.js";
+import { backendBuildDigest, backendImageDefinition, prepareBackendImage, type BackendImageReview } from "../backend-image.js";
+import { backendInventory, backendSources, repairTarget, validateBackendInventory } from "../backend-inventory.js";
+import { prepareBackend, type BackendReview } from "../backend-profile.js";
+import { reconstructBackend } from "../backend.js";
+import { dockerPolicy, dockerSuiteHash, imageLabels, validImage } from "../docker-profile.js";
+import { backendFixture, reviewFor } from "./backend-fixture.js";
+import { mockImage } from "./docker-fixture.js";
+
+const root = fileURLToPath(new URL("../../../../../", import.meta.url));
+const revision = "a".repeat(40);
+const merge = "504563d47a25449b6ac62be4c8d52d075e3a9c33";
+const paths = ["package-lock.json", "package.json", "tsconfig.json"];
+
+// Synthetic review only. Reproduce the Git fixture on autocrlf test hosts;
+// the production comparison must reject even a line-ending substitution.
+async function fixture() {
+  const files = await Promise.all(paths.map(async path => ({ path,
+    bytes: Buffer.from((await readFile(join(root, path), "utf8")).replaceAll("\r\n", "\n")) })));
+  const backend = reviewFor(revision);
+  const trusted = backend.trusted.map(pin => {
+    const file = files.find(row => row.path === pin.path);
+    return file ? { path: pin.path, size: file.bytes.length, digest: sha256(file.bytes) } : pin;
+  });
+  const { compiler, tests } = backendInventory(revision);
+  return { review: reviewOf({ ...backend, trusted }), inputs: { compiler, tests, files } };
+}
+
+function reviewOf(backend: BackendReview): BackendImageReview {
+  const { suiteHash, policyDigest } = prepareBackend(backend);
+  return { backend, profile: "codeguardian-backend/v2", suiteHash, policyDigest, platform: "linux/amd64",
+    preparationPolicy: "backend-image-preparation/v1", baseImageDigest: `sha256:${sha256("synthetic base only")}`,
+    buildDefinitionDigest: backendBuildDigest };
+}
+
+test("reviewed scope matches the TypeScript project and all backend test entries without granting discovery authority", async () => {
+  const { inputs } = await fixture();
+  const config = inputs.files[2].bytes;
+  assert.equal(sha256(config), backendImageDefinition.context["tsconfig.json"]);
+  const project = ts.parseJsonConfigFileContent(JSON.parse(config.toString()), ts.sys, root);
+  assert.deepEqual(project.errors, []);
+  const compiler = project.fileNames.map(name => relative(root, name).replaceAll("\\", "/"));
+  const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
+    .map(name => `src/${name.replaceAll("\\", "/")}`);
+  validateBackendInventory(revision, compiler, tests);
+  assert.equal(compiler.length, 161);
+  assert.equal(tests.length, 46);
+  assert.ok(backendSources.includes(repairTarget));
+  assert.ok(!backendSources.some(path => /backend-image|sonar\/(scanner|acquisition|main-context|lifecycle)\.ts/.test(path)));
+});
+
+test("only the PR #30 merge admits the pre-preparation layout, including scanner support and regressions", () => {
+  const { compiler, tests, definitions } = backendInventory(merge);
+  assert.equal(compiler.length, 159);
+  assert.equal(tests.length, 45);
+  assert.ok(tests.includes("src/agents/quality-verifier/sonar/tests/scanner.test.ts"));
+  assert.ok(definitions.includes("src/agents/quality-verifier/sonar/main-context.ts"));
+  const review = reviewFor(merge);
+  assert.throws(() => prepareBackend(review));
+  const historical = { ...review, trusted: review.trusted.filter(pin => !pin.path.includes("backend-image")),
+    cases: review.cases.filter(row => !row.path.includes("backend-image")) };
+  assert.deepEqual(prepareBackend(historical).regression.slice(5), tests);
+  assert.throws(() => prepareBackend({ ...historical, baseCommit: revision }));
+  assert.throws(() => validateBackendInventory(revision, compiler, tests));
+  assert.throws(() => backendInventory("main"));
+});
+
+test("reconstruction recognizes the two new Sonar documents without exporting them or broadening repair scope", async t => {
+  const { host, input } = await backendFixture(t, { tree(entries) {
+    for (const name of ["ACQUISITION.md", "SCANNER.md"]) {
+      entries.push({ path: `src/agents/quality-verifier/sonar/${name}`, bytes: Buffer.from("not an input") });
+    }
+  } });
+  const pair = await reconstructBackend(host, input);
+  assert.deepEqual(pair.sources("baseline").map(file => file.path), backendSources);
+  assert.equal(pair.binding.filePath, repairTarget);
+  assert.equal(pair.verified, false);
+});
+
+test("a deterministic reviewed preparation grants neither an image nor execution or repair", async () => {
+  const { review, inputs } = await fixture();
+  const result = prepareBackendImage(review, inputs);
+  assert.deepEqual(prepareBackendImage(review, { ...inputs, compiler: [...inputs.compiler].reverse(),
+    tests: [...inputs.tests].reverse() }), result);
+  assert.equal(result.image, "unavailable");
+  assert.equal(result.independentImageReviewRequired, true);
+  assert.equal(result.verified || result.executionAuthorized || result.repairAuthorized, false);
+  assert.ok(!("imageId" in result || "sources" in result || "execute" in result));
+  assert.ok(!JSON.stringify(result).includes("node_modules"));
+  assert.deepEqual([result.lockfileDigest, result.manifestDigest, result.compilerDigest], inputs.files.map(f => sha256(f.bytes)));
+  assert.deepEqual(backendImageDefinition.install, ["npm", "ci", "--include=dev", "--include=optional", "--ignore-scripts",
+    "--no-audit", "--no-fund"]);
+  assert.equal(backendImageDefinition.runtimeInstall, false);
+  assert.ok([result, backendImageDefinition, backendImageDefinition.install, backendImageDefinition.tools,
+    backendImageDefinition.context].every(Object.isFrozen));
+  const other = reviewOf({ ...review.backend, harnessDigest: sha256("alternate reviewed harness") });
+  const rebound = prepareBackendImage(other, inputs);
+  assert.notEqual(rebound.toolingDigest, result.toolingDigest);
+  assert.notEqual(rebound.preparationDigest, result.preparationDigest);
+  assert.notEqual(prepareBackendImage({ ...review, baseImageDigest: `sha256:${sha256("other base")}` }, inputs).preparationDigest,
+    result.preparationDigest);
+});
+
+test("missing, stale, duplicate, mis-cased and unexpected compile or regression paths are rejected", async () => {
+  const { review, inputs } = await fixture();
+  for (const key of ["compiler", "tests"] as const) {
+    const [first, ...rest] = inputs[key];
+    for (const paths of [rest, [...rest, "src/stale.ts"], [rest[0], ...rest], [first.toUpperCase(), ...rest],
+      ["../escape.ts", ...rest], [...inputs[key], "src/extra.ts"], [...inputs[key], "src/new.test.ts"]]) {
+      assert.throws(() => prepareBackendImage(review, { ...inputs, [key]: paths }));
+    }
+  }
+});
+
+test("the pinned v3 graph matches the required developer tools, native binary and disabled lifecycle hooks", async () => {
+  const { inputs } = await fixture();
+  const [lock, manifest] = inputs.files.map(file => JSON.parse(file.bytes.toString()));
+  const { tools } = backendImageDefinition;
+  assert.equal(lock.lockfileVersion, 3);
+  const packages = lock.packages;
+  assert.deepEqual(packages[""].dependencies, manifest.dependencies);
+  assert.deepEqual(packages[""].devDependencies, manifest.devDependencies);
+  for (const [name, version] of Object.entries({ typescript: tools.typescript, tsx: tools.tsx, "@types/node": tools.nodeTypes,
+    esbuild: tools.esbuild })) {
+    const entry = packages[`node_modules/${name}`];
+    assert.equal(entry.dev, true);
+    assert.equal(entry.version, version);
+  }
+  const binary = packages["node_modules/@esbuild/linux-x64"];
+  assert.deepEqual([binary.cpu, binary.os, binary.optional], [["x64"], ["linux"], true]);
+  assert.equal(`@esbuild/linux-x64@${binary.version}`, tools.native);
+  assert.deepEqual(Object.keys(packages).filter(name => packages[name].hasInstallScript),
+    ["node_modules/esbuild", "node_modules/fsevents"]);
+  assert.deepEqual(packages["node_modules/fsevents"].os, ["darwin"]);
+  assert.deepEqual(manifest.allowScripts, { [`esbuild@${tools.esbuild}`]: true });
+});
+
+for (const path of paths) {
+  test(`an altered ${path} cannot pass even with fresh matching review metadata`, async () => {
+    const { review, inputs } = await fixture();
+    const original = inputs.files.find(file => file.path === path)!.bytes.toString();
+    const content = JSON.parse(original);
+    if (path === "package.json") content.scripts.preinstall = "untrusted";
+    if (path === "package-lock.json") delete content.packages["node_modules/@esbuild/linux-x64"];
+    if (path === "tsconfig.json") content.include = ["tools.ts"];
+    for (const text of [JSON.stringify(content), original.replaceAll("\n", "\r\n")]) {
+      const bytes = Buffer.from(text);
+      const files = inputs.files.map(file => file.path === path ? { path, bytes } : file);
+      assert.throws(() => prepareBackendImage(review, { ...inputs, files }));
+      const trusted = review.backend.trusted.map(pin => pin.path === path ? { path, digest: sha256(bytes), size: bytes.length } : pin);
+      const changed = reviewOf({ ...review.backend, trusted });
+      assert.throws(() => prepareBackendImage(changed, { ...inputs, files }));
+      assert.throws(() => prepareBackendImage(changed, inputs));
+    }
+  });
+}
+
+test("no missing, substituted, candidate-controlled or shared-memory build inputs", async () => {
+  const { review, inputs } = await fixture();
+  const [first, ...rest] = inputs.files;
+  const shared = new Uint8Array(new SharedArrayBuffer(first.bytes.length));
+  shared.set(first.bytes);
+  for (const files of [rest, [...inputs.files, first], [rest[0], ...rest], [{ ...first, bytes: shared }, ...rest],
+    ...[".npmrc", "../package.json", "Package-lock.json", "node_modules/tsx", repairTarget, "Dockerfile"].map(path =>
+      [{ ...first, path }, ...rest])]) assert.throws(() => prepareBackendImage(review, { ...inputs, files }));
+  for (const change of [{ command: "npm install" }, { imageId: mockImage.imageId }, { config: ".npmrc" },
+    { install: [] }, { source: "candidate" }, { execute: () => assert.fail() }]) {
+    assert.throws(() => prepareBackendImage(review, { ...inputs, ...change }));
+  }
+});
+
+test("wrong policy, stale review, unsupported platform and substituted build or image identities fail closed", async () => {
+  const { review, inputs } = await fixture();
+  for (const change of [{ profile: "codeguardian-backend/v1" }, { profile: "synthetic-number-v1" },
+    { suiteHash: dockerSuiteHash(mockImage) }, { policyDigest: sha256("another policy") },
+    { preparationPolicy: "backend-image-preparation/v2" }, { platform: "linux/arm64" }, { platform: "windows/amd64" },
+    { baseImageDigest: undefined }, { baseImageDigest: "node:latest" }, { baseImageDigest: `sha256:${"0".repeat(64)}` },
+    { buildDefinitionDigest: sha256("substituted build") }, { imageId: mockImage.imageId }, { approved: true },
+    { backend: { ...review.backend, harnessDigest: sha256("unreviewed harness") } }]) {
+    assert.throws(() => prepareBackendImage({ ...review, ...change } as BackendImageReview, inputs));
+  }
+});
+
+test("the synthetic-only image profile remains distinct and cannot consume a preparation receipt", async () => {
+  const { review, inputs } = await fixture();
+  const receipt = prepareBackendImage(review, inputs);
+  assert.ok(validImage(mockImage));
+  assert.equal(imageLabels(mockImage)["codeguardian.profile"], "synthetic-number-v1");
+  assert.equal(dockerPolicy(mockImage).timeoutMs, 55_000);
+  assert.equal(validImage({ ...receipt, imageId: mockImage.imageId }), false);
+  assert.notEqual(receipt.suiteHash, dockerSuiteHash(mockImage));
+});
