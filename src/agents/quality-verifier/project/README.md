@@ -15,7 +15,7 @@
 
 ### Reviewed profile and inputs
 
-`codeguardian-backend/v2` is for `shadow0378/codeguardian-ai` only. The [inventory](backend-inventory.ts) replaces the a631284 layout. It covers the exact PR #30 merge `504563d47a25449b6ac62be4c8d52d075e3a9c33` (159 compiler inputs, 45 regression files) and the D3B.1 layout (161 and 46, adding `backend-image.ts` and its test). Only that full merge ID selects the smaller set. No fallback to v1 pins, discovery, branch names or test counts. Review each layout change explicitly. Supply an independently reviewed full lowercase Git ID and a dedicated immutable object store mapped to this repository.
+`codeguardian-backend/v2` is for `shadow0378/codeguardian-ai` only. The [inventory](backend-inventory.ts) replaces the a631284 layout. It covers the exact PR #30 merge `504563d47a25449b6ac62be4c8d52d075e3a9c33` (159 compiler inputs, 45 regression files) and the combined D3B.1/C4B layout (164 and 47, adding `backend-image.ts`, `sonar/controlled.ts`, `sonar/transport.ts` and the backend-image and controlled tests). Only that full merge ID selects the smaller set. No fallback to v1 pins, discovery, branch names or test counts. Review each layout change explicitly. Supply an independently reviewed full lowercase Git ID and a dedicated immutable object store mapped to this repository.
 
 | Role | Exact scope at this baseline |
 | --- | --- |

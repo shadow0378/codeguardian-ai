@@ -79,11 +79,16 @@ function layout(extraSupport: string[], extraTests: string[]) {
   return Object.freeze({ tests, definitions, compiler });
 }
 
-// Only the exact PR #30 merge predates these two files. Never infer a smaller
-// inventory from missing files. Both layouts still require fresh pins and grants.
+// Only the exact PR #30 merge selects the layout before PR #31 and C4B.
+// Never infer a smaller inventory from missing files. Both layouts need fresh pins and grants.
 const merged = layout([], []);
-const current = layout(["src/agents/quality-verifier/project/backend-image.ts"],
-  ["src/agents/quality-verifier/project/tests/backend-image.test.ts"]);
+const current = layout([
+  "src/agents/quality-verifier/project/backend-image.ts",
+  ...modules("src/agents/quality-verifier/sonar", "controlled", "transport")
+], [
+  "src/agents/quality-verifier/project/tests/backend-image.test.ts",
+  "src/agents/quality-verifier/sonar/tests/controlled.test.ts"
+]);
 export const { tests: backendTests, definitions } = current;
 
 export function backendInventory(baseCommit: string) {

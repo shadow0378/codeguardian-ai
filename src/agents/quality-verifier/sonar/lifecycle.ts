@@ -11,7 +11,9 @@ export type MockCommand = Operation & (
   | { readonly action: "poll"; readonly taskId: string }
   | { readonly action: "retrieve"; readonly taskId: string; readonly analysisId: string }
 );
+type PreflightFailure = "SCANNER_INPUT_REJECTED" | "CREDENTIAL_UNAVAILABLE" | "CAPABILITY_UNAVAILABLE";
 export type MockReply = { readonly operationDigest: string } & (
+  | { readonly status: "not-started"; readonly reason: PreflightFailure }
   | { readonly status: "ambiguous" | "unavailable" }
   | { readonly status: "submitted" | "pending" | "processing" | "failed" | "cancelled"; readonly taskId: string }
   | { readonly status: "completed"; readonly taskId: string; readonly analysisId: string }
@@ -32,7 +34,7 @@ type Step = "prepared" | "awaiting-authorization" | "submission-requested" | "su
   "processing" | "completed" | "retrieved" | "validated";
 type Trace = { phase?: Phase; step: Step }[];
 type Stopped = "rejected" | "failed" | "cancelled" | "timed-out" | "evidence-unavailable" | "reconciliation-required";
-type Reason = Unavailable | "INVALID_REQUEST" | "AUTHORIZATION_REQUIRED" | "AUTHORIZATION_EXPIRED" | "DUPLICATE" |
+type Reason = Unavailable | PreflightFailure | "INVALID_REQUEST" | "AUTHORIZATION_REQUIRED" | "AUTHORIZATION_EXPIRED" | "DUPLICATE" |
   "AMBIGUOUS_SUBMISSION" | "INVALID_TRANSITION" | "TASK_FAILED" | "CANCELLED" | "DEADLINE" | "POLL_LIMIT" |
   "PROVIDER_FAILURE" | "INVALID_CLOCK";
 export type MockAcquisitionResult = {
@@ -110,6 +112,12 @@ async function submit(session: Session, operation: Operation) {
   session.trace.push({ phase, step: "submission-requested" });
   const reply = await exchange(session, { ...operation, action: "submit" });
   if (reply.status === "ambiguous") throw new Stop("reconciliation-required", "AMBIGUOUS_SUBMISSION");
+  if (reply.status === "not-started" && fields(reply, "operationDigest", "status", "reason")) {
+    if (reply.reason === "CAPABILITY_UNAVAILABLE") throw new Stop("evidence-unavailable", reply.reason);
+    if (reply.reason === "SCANNER_INPUT_REJECTED" || reply.reason === "CREDENTIAL_UNAVAILABLE") {
+      throw new Stop("rejected", reply.reason);
+    }
+  }
   if (reply.status !== "submitted" || !fields(reply, "operationDigest", "status", "taskId") || !identifier(reply.taskId)) {
     throw new Stop("rejected", "INVALID_TRANSITION");
   }

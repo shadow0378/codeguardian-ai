@@ -2,7 +2,7 @@
 
 `evaluateMockSonar(plan, pair)` compares two **synthetic** analyses of a single authorized S7773 objective. It does not authorize a repair, run a scanner, read a credential, execute a project or contact a service. There is no workflow, checkpoint or reporting integration. The fixture statuses are local policy vocabulary, not a claim about SonarQube Cloud response fields.
 
-For the sequential acquisition simulation, see [Phase 7E-C2B](ACQUISITION.md). For the stricter, dedicated Free-plan main-context preparation, see [Phase 7E-C4A](SCANNER.md).
+For the sequential acquisition simulation, see [Phase 7E-C2B](ACQUISITION.md). For the dedicated Free-plan main-context preparation and controlled offline scanner adapter, see [Phases 7E-C4A and C4B](SCANNER.md).
 
 ## What must match
 
