@@ -5,7 +5,7 @@ import type { MockAnalysis, MockAssessment, MockEvidence, MockPlan, Unavailable 
 
 type Prepared = NonNullable<ReturnType<typeof prepareMockBinding>>;
 
-function validProject(plan: MockPlan, expected: Prepared, project: MockEvidence["project"]) {
+export function validProject(plan: MockPlan, expected: Prepared, project: MockEvidence["project"]) {
   return fields(project, "kind", "binding", "evidenceDigest", "outcome") && project.kind === "mock-project-receipt/v1" &&
     project.outcome === "would-pass" && project.evidenceDigest === plan.projectEvidenceDigest &&
     fields(project.binding, ...Object.keys(expected.binding)) &&
@@ -13,8 +13,8 @@ function validProject(plan: MockPlan, expected: Prepared, project: MockEvidence[
     isDeepStrictEqual(project.binding, expected.binding);
 }
 
-function validateAnalysis(plan: MockPlan, expected: Prepared, phase: MockAnalysis["phase"],
-                          data: MockAnalysis): Unavailable | undefined {
+export function validateAnalysis(plan: MockPlan, expected: Prepared, phase: MockAnalysis["phase"],
+                                 data: MockAnalysis): Unavailable | undefined {
   if (!fields(data, "kind", "bindingDigest", "phase", "destination", "revision", "treeDigest", "fileHash", "taskId",
     "analysisId", "startedAt", "completedAt", "scannerExitCode", "taskStatus", "complete", "fileAnalyzed", "ruleActive",
     "target", "otherFindingCount", "otherFindings", "qualityGate") || data.kind !== "mock-sonar-analysis/v1" ||
