@@ -49,10 +49,10 @@ test("reviewed scope matches the TypeScript project and all backend test entries
   const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
     .map(name => `src/${name.replaceAll("\\", "/")}`);
   validateBackendInventory(revision, compiler, tests);
-  assert.equal(compiler.length, 161);
-  assert.equal(tests.length, 46);
+  assert.equal(compiler.length, 164);
+  assert.equal(tests.length, 47);
   assert.ok(backendSources.includes(repairTarget));
-  assert.ok(!backendSources.some(path => /backend-image|sonar\/(scanner|acquisition|main-context|lifecycle)\.ts/.test(path)));
+  assert.ok(!backendSources.some(path => /backend-image|sonar\/(scanner|acquisition|main-context|lifecycle|controlled|transport)\.ts/.test(path)));
 });
 
 test("only the PR #30 merge admits the pre-preparation layout, including scanner support and regressions", () => {
@@ -63,8 +63,13 @@ test("only the PR #30 merge admits the pre-preparation layout, including scanner
   assert.ok(definitions.includes("src/agents/quality-verifier/sonar/main-context.ts"));
   const review = reviewFor(merge);
   assert.throws(() => prepareBackend(review));
-  const historical = { ...review, trusted: review.trusted.filter(pin => !pin.path.includes("backend-image")),
-    cases: review.cases.filter(row => !row.path.includes("backend-image")) };
+  const addedSinceMerge = new Set([
+    "src/agents/quality-verifier/project/backend-image.ts", "src/agents/quality-verifier/project/tests/backend-image.test.ts",
+    "src/agents/quality-verifier/sonar/controlled.ts", "src/agents/quality-verifier/sonar/transport.ts",
+    "src/agents/quality-verifier/sonar/tests/controlled.test.ts"
+  ]);
+  const historical = { ...review, trusted: review.trusted.filter(pin => !addedSinceMerge.has(pin.path)),
+    cases: review.cases.filter(row => !addedSinceMerge.has(row.path)) };
   assert.deepEqual(prepareBackend(historical).regression.slice(5), tests);
   assert.throws(() => prepareBackend({ ...historical, baseCommit: revision }));
   assert.throws(() => validateBackendInventory(revision, compiler, tests));
