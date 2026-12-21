@@ -8,7 +8,8 @@ import { validFormatting } from "../checks.js";
 import { bindSourcePair, type SourceAttempt } from "../shared/binding.js";
 import { createSourceManifest, validateSourceManifest, type SourceFile } from "../shared/manifest.js";
 import { readBase, VerificationFailure, type VerificationInput } from "../workspace.js";
-import { backendSources, repairTarget } from "./backend-inventory.js";
+import { backendInventory, backendSources, repairTarget } from "./backend-inventory.js";
+import { backendImageDefinition, prepareBackendImage, type BackendImageReview } from "./backend-image.js";
 import { backendLimits, prepareBackend, type BackendPlan, type BackendReview } from "./backend-profile.js";
 import type { DockerProjectHost } from "./docker.js";
 
@@ -59,7 +60,7 @@ function checkCompiler(bytes: Buffer) {
   })) reject();
 }
 
-// Private to the fresh verify grant. Only the fixed source subset survives this traversal.
+// Private to the fresh verify grant. Keep pinned definitions separate from shared source.
 async function readTree(root: string, plan: BackendPlan, signal: AbortSignal, guard: () => void) {
   const pending = new Map([...plan.expected.files, ...plan.inputs].map(entry => [entry.path, entry]));
   const directories = new Set<string>();
@@ -92,14 +93,15 @@ async function readTree(root: string, plan: BackendPlan, signal: AbortSignal, gu
   await visit(await revisionRoot(root, plan.baseCommit, signal), "");
   if (blobs.size !== pending.size || directories.size) reject();
   const sources: SourceFile[] = [];
+  const trusted: SourceFile[] = [];
   for (const [path, pin] of pending) {
     guard();
     const bytes = await readRevisionObject(root, blobs.get(path)!, "blob", signal);
     if (bytes.length !== pin.size || sha256(bytes) !== pin.digest) reject();
     if (path === "tsconfig.json") checkCompiler(bytes);
-    if (exported.has(path)) sources.push({ path, bytes: new Uint8Array(bytes) });
+    (exported.has(path) ? sources : trusted).push({ path, bytes: new Uint8Array(bytes) });
   }
-  return sources;
+  return { sources, trusted };
 }
 
 function checkArtifact(input: VerificationInput, artifact: BackendHost["artifact"], grant: RevisionGrant) {
@@ -127,7 +129,7 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
       !validFormatting(before, after, verifyEdit(input, before, after))) reject();
   guard();
 
-  const original = await readTree(host.revision.objectRoot, plan, signal, guard);
+  const { sources: original, trusted } = await readTree(host.revision.objectRoot, plan, signal, guard);
   const baseline = validateSourceManifest(backendSources, original, plan.expected);
   if (baseline.files.find(file => file.path === repairTarget)?.digest !== before.hash) reject();
   const proposed = original.map(({ path, bytes }) => ({ path, bytes: new Uint8Array(path === repairTarget ? edited : bytes) }));
@@ -136,7 +138,7 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
     taskId: task.taskId, retryCount: task.retryCount, filePath: repairTarget, patchRef: change.patchRef, policyDigest: plan.policyDigest };
   const binding = bindSourcePair(attempt, backendSources, original, proposed);
   guard();
-  return Object.freeze({ kind: "offline-backend-pair/v1", verified: false, plan, baseline, candidate, binding,
+  const pair = Object.freeze({ kind: "offline-backend-pair/v1", verified: false, plan, baseline, candidate, binding,
     revisionBinding: grant.bindingHash, requireSonar: grant.requireSonar,
     // Not serialized. No mutable view of either retained tree ever leaves the host.
     sources(phase: "baseline" | "candidate"): SourceFile[] {
@@ -145,10 +147,10 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
       return (phase === "baseline" ? original : proposed).map(({ path, bytes }) => ({ path, bytes: new Uint8Array(bytes) }));
     }
   } as const);
+  return { pair, attempt, trusted, guard };
 }
 
-/** Host-only preparation. No executor, test callback, checkout, image or workflow result. */
-export async function reconstructBackend(host: BackendHost, request: VerificationInput, signal?: AbortSignal) {
+async function authorizedBackend(host: BackendHost, request: VerificationInput, signal?: AbortSignal) {
   const budget = deadline(backendLimits.preparationMs, signal);
   const end = performance.now() + backendLimits.preparationMs;
   let lease: ReturnType<typeof deadline> | undefined;
@@ -172,7 +174,8 @@ export async function reconstructBackend(host: BackendHost, request: Verificatio
       if (!grant.current() || active.aborted || performance.now() >= end) reject();
     };
     guard();
-    return await reconstruct(fixed, input, plan, grant, active, guard);
+    const result = await reconstruct(fixed, input, plan, grant, active, guard);
+    return { ...result, expiresAt: grant.expiresAt, runRoot, objectRoot: authority.objectRoot };
   } catch {
     // Do not disclose private object locations, approval errors or resolver output.
     reject();
@@ -180,4 +183,24 @@ export async function reconstructBackend(host: BackendHost, request: Verificatio
     lease?.close();
     budget.close();
   }
+}
+
+/** Host-only preparation. No executor, test callback, checkout, image or workflow result. */
+export async function reconstructBackend(host: BackendHost, request: VerificationInput, signal?: AbortSignal) {
+  return (await authorizedBackend(host, request, signal)).pair;
+}
+
+/** Private staging boundary. Never accept a serialized pair, image receipt or source list. */
+export async function reconstructStagingInputs(host: BackendHost, request: VerificationInput,
+                                               review: BackendImageReview, signal: AbortSignal) {
+  const image = structuredClone(review);
+  if (!isDeepStrictEqual(image.backend, host.review)) reject();
+  const inputs = await authorizedBackend(host, request, signal);
+  const { pair: { plan }, trusted, guard } = inputs;
+  guard();
+  const { compiler, tests } = backendInventory(plan.baseCommit);
+  const files = trusted.filter(file => Object.hasOwn(backendImageDefinition.context, file.path));
+  const preparation = prepareBackendImage(image, { compiler, tests, files });
+  if (preparation.suiteHash !== plan.suiteHash || preparation.policyDigest !== plan.policyDigest) reject();
+  return { ...inputs, image, preparation };
 }
