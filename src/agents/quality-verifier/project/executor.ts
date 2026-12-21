@@ -16,7 +16,7 @@ export type MockComparison = Decision & {
 };
 
 // Only compare complete, inventory-matched phases. An improvement is not a clean baseline.
-function compareComplete(baseline: PhaseEvidence, candidate: PhaseEvidence): Decision {
+export function compareComplete(baseline: PhaseEvidence, candidate: PhaseEvidence): Decision {
   const existing = new Set(baseline.compilation.diagnostics);
   const newFailure = candidate.compilation.diagnostics.some(id => !existing.has(id)) ||
     candidate.regression.tests.some((test, i) => test.status === "failed" && baseline.regression.tests[i].status !== "failed");
