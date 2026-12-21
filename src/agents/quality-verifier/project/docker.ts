@@ -12,7 +12,7 @@ import { EngineError, inspectImage, runContainer, type ContainerReceipt, type En
 import { dockerPolicy, dockerSuiteHash, modulePath, sourceHashes, treeDigest, validImage, type VerificationImage } from "./docker-profile.js";
 import { validateExecution, type Decision, type PhaseEvidence, type Problem } from "./evidence.js";
 import { compareComplete } from "./executor.js";
-import { prepareComparison, type ProjectBinding } from "./policy.js";
+import { compareDigests as compareCodeUnits, prepareComparison, type ProjectBinding } from "./policy.js";
 
 /** Privileged in-process capabilities, never serialized as tool parameters. */
 export interface DockerProjectHost {
@@ -89,7 +89,8 @@ async function compare(host: DockerProjectHost, input: VerificationInput, engine
     const { change, ...attempt } = structuredClone(input);
     const { run, task } = attempt;
     if (!change || run.repository !== "offline/reviewed-numbers" || task.issue.filePath !== modulePath ||
-        !isDeepStrictEqual(Object.keys(host).sort(), ["artifact", "branch", "image", "resolvePatch", "revision", "runRoot", "scanHash"])) {
+        !isDeepStrictEqual(Object.keys(host).sort(compareCodeUnits),
+          ["artifact", "branch", "image", "resolvePatch", "revision", "runRoot", "scanHash"])) {
       return rejected("INVALID_INPUT");
     }
     if (revision.policy.suiteHash !== dockerSuiteHash(image)) return rejected("AUTHORIZATION_REQUIRED");

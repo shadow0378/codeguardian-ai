@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { deadline } from "../../../workflow/limits.js";
 import { confinement, imageLabels, sourceHashes, type VerificationImage } from "./docker-profile.js";
 import type { ExecutionRequest, ExecutionResult } from "./evidence.js";
-import { isDigest } from "./policy.js";
+import { compareDigests as compareCodeUnits, isDigest } from "./policy.js";
 
 export type Engine = (method: "GET" | "POST" | "DELETE", path: string, signal: AbortSignal,
   body?: object) => Promise<{ status: number; bytes: Buffer }>;
@@ -92,7 +92,7 @@ function checkContainer(info: Inspection, receipt: ContainerReceipt, nonce: stri
   const environment = actual.Env?.filter(value => !/^(?:NODE_VERSION=24\.18\.0|YARN_VERSION=\d+\.\d+\.\d+)$/.test(value));
   if (!owned(info, receipt.name, nonce) || info.Id !== receipt.containerId || info.Image !== image.imageId ||
       info.State.Status !== "created" || info.State.Running !== false || !contains(actual, { ...config, Cmd: [payload] }) ||
-      !isDeepStrictEqual(environment?.sort(), Env.sort()) || !contains(applied, required) ||
+      !isDeepStrictEqual(environment?.sort(compareCodeUnits), Env.sort(compareCodeUnits)) || !contains(applied, required) ||
       !Array.isArray(info.Mounts) || info.Mounts.length || actual.Volumes != null ||
       !["Binds", "Mounts", "VolumesFrom", "Devices", "DeviceRequests", "CapAdd"].every(key => empty(applied[key])) ||
       applied.PidMode || applied.UsernsMode || applied.UTSMode) throw new EngineError("UNSAFE_CONFIGURATION");
@@ -181,6 +181,7 @@ export async function runContainer(engine: Engine, image: VerificationImage, req
   // Only the fixed, non-sensitive fixture is transported. No checkout, tar,
   // host directory, daemon socket or candidate-defined path crosses this boundary.
   const payload = Buffer.from(text).toString("base64");
+  let outcome: ExecutionResult | { error: unknown };
   try {
     // A cancelled create can still commit in the daemon. Drain this bounded
     // operation, then check cancellation before start and remove the exact ID.
@@ -223,19 +224,20 @@ export async function runContainer(engine: Engine, image: VerificationImage, req
     if (![0, 1].includes(state.ExitCode)) throw new EngineError("INFRASTRUCTURE_FAILURE");
     const logs = await call("logs", "GET", `${path}/logs?stdout=1&stderr=1`, signal);
     if (logs.status !== 200) throw new EngineError("INCOMPLETE");
-    return { request, status: "completed", startedAt, endedAt: new Date().toISOString(),
+    outcome = { request, status: "completed", startedAt, endedAt: new Date().toISOString(),
       ...measurements(logs.bytes, phase, state.ExitCode) };
   } catch (error) {
     // An abort reason is caller-controlled. It cannot establish a failed connect.
     if (signal.aborted && !(error instanceof EngineError)) {
       receipt.failure = { ...step, reason: "ABORTED" };
-      throw error;
+      outcome = { error };
+    } else {
+      receipt.failure = failure(step, error);
+      if (step.operation === "create" && step.status === undefined && receipt.failure.reason === "DOCKER_UNAVAILABLE") {
+        receipt.creation = "not-sent";
+      }
+      outcome = { error: new EngineError(receipt.failure.reason) };
     }
-    receipt.failure = failure(step, error);
-    if (step.operation === "create" && step.status === undefined && receipt.failure.reason === "DOCKER_UNAVAILABLE") {
-      receipt.creation = "not-sent";
-    }
-    throw new EngineError(receipt.failure.reason);
   } finally {
     if (receipt.creation === "uncertain" || receipt.creation === "acknowledged") {
       try {
@@ -243,8 +245,11 @@ export async function runContainer(engine: Engine, image: VerificationImage, req
         receipt.removed = true;
       } catch (error) {
         receipt.cleanupFailure = failure(step, error);
-        throw new EngineError("CLEANUP_UNCONFIRMED");
       }
     }
   }
+  // Unconfirmed cleanup takes precedence without discarding the original failure receipt.
+  if (receipt.cleanupFailure) throw new EngineError("CLEANUP_UNCONFIRMED");
+  if ("error" in outcome) throw outcome.error;
+  return outcome;
 }
