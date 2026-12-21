@@ -1,7 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { compareDigests as comparePaths } from "./policy.js";
 
-// Reviewed a631284 input shape. No globs, checkout enumeration or candidate-supplied paths.
-// A different layout requires a new review, including any new tests in this directory.
+// Explicit v2 inputs. A new path needs review, even if the compiler would discover it.
+// Keep the shared v1 source inventory unchanged; verifier infrastructure is pin-only.
 function modules(directory: string, ...names: string[]) {
   return names.map(name => `${directory}/${name}.ts`);
 }
@@ -28,12 +29,13 @@ export const backendSources = Object.freeze([
   ...modules("src/server/services", "activity", "report", "runs", "tasks")
 ].sort(comparePaths));
 
-export const backendTests = Object.freeze([
+const regressionFiles = [
   ...modules("src/agents/code-repair/tests", "agent.test", "omega.test", "parse-int.test", "workspace.test"),
   ...modules("src/agents/morning-report/tests", "agent.test", "channels.test", "integration.test"),
-  ...modules("src/agents/quality-verifier/project/tests", "comparison.test", "docker.test", "executor.test"),
+  ...modules("src/agents/quality-verifier/project/tests", "backend-eligibility.test", "backend.test", "comparison.test",
+    "docker.test", "executor.test"),
   ...modules("src/agents/quality-verifier/shared/tests", "binding.test", "manifest.test"),
-  ...modules("src/agents/quality-verifier/sonar/tests", "binding.test", "policy.test"),
+  ...modules("src/agents/quality-verifier/sonar/tests", "acquisition.test", "binding.test", "lifecycle.test", "policy.test", "scanner.test"),
   ...modules("src/agents/quality-verifier/tests", "agent.test", "candidate.test", "integration.test", "parse-int.test"),
   ...modules("src/agents/repository-scanner", "cli.test", "scanner.test"),
   ...modules("src/agents/task-planner/tests", "agent.test", "handoff.test", "omega.test"),
@@ -41,20 +43,23 @@ export const backendTests = Object.freeze([
   "src/integrations/four-agents.test.ts", "src/integrations/sonarqube/client.test.ts",
   ...modules("src/server/tests", "http.test", "reporting.test", "storage.test"),
   ...modules("src/workflow/tests", "authorization.test", "email.test", "recovery.test", "revision-recovery.test", "revision.test", "workflow.test")
-].sort(comparePaths));
+];
 
 export const dependencies = Object.freeze(["package-lock.json", "package.json"]);
 
 // Required, but never shared source, repair input or test discovery. The trusted host
 // pins each exact blob separately; D2 checks identity only and does not export it.
-export const definitions = Object.freeze([
-  ...backendTests, "tsconfig.json", "omega.agent.json", "quickstart.ts", "skills.ts", "tools.ts",
+const support = [
+  "tsconfig.json", "omega.agent.json", "quickstart.ts", "skills.ts", "tools.ts",
   ...modules("scripts", "check-scaffold", "prepare-verification"),
   "docker/verification/Dockerfile", "docker/verification/number.test.ts",
   "docker/verification/reporter.mjs", "docker/verification/runner.mjs",
   "src/agents/code-repair/tests/fixtures.ts", "src/agents/morning-report/tests/fixtures.ts",
-  ...modules("src/agents/quality-verifier/project/tests", "docker-fixture", "docker.integration", "fake-engine", "fixtures"),
-  "src/agents/quality-verifier/shared/tests/fixtures.ts", "src/agents/quality-verifier/sonar/tests/fixtures.ts",
+  ...modules("src/agents/quality-verifier/project", "backend", "backend-inventory", "backend-profile"),
+  ...modules("src/agents/quality-verifier/project/tests", "backend-fixture", "docker-fixture", "docker.integration", "fake-engine", "fixtures"),
+  "src/agents/quality-verifier/shared/tests/fixtures.ts",
+  ...modules("src/agents/quality-verifier/sonar", "acquisition", "lifecycle", "main-context", "scanner"),
+  ...modules("src/agents/quality-verifier/sonar/tests", "fixtures", "simulation"),
   "src/agents/quality-verifier/tests/fixtures.ts", "src/agents/task-planner/tests/fixtures.ts",
   ...modules("src/integrations/email/tests", "claim-worker", "fixtures"),
   "src/integrations/sonarqube/fixtures/analysis.ts", "src/server/tests/fixtures.ts",
@@ -64,4 +69,38 @@ export const definitions = Object.freeze([
   ...modules("src/workflow", "artifacts", "authorization", "cli", "email", "index", "limits", "offline", "orchestrator",
     "reporting", "revision", "schedule", "stages", "store", "types"),
   ...modules("src/workflow/tests", "crash-worker", "fixtures", "revision-fixture")
-].sort(comparePaths));
+];
+
+function layout(extraSupport: string[], extraTests: string[]) {
+  const tests = Object.freeze([...regressionFiles, ...extraTests].sort(comparePaths));
+  const definitions = Object.freeze([...support, ...extraSupport, ...tests].sort(comparePaths));
+  const compiler = Object.freeze([...backendSources, ...definitions].filter(path =>
+    path.endsWith(".ts") && !path.startsWith("docker/")).sort(comparePaths));
+  return Object.freeze({ tests, definitions, compiler });
+}
+
+// Only the exact PR #30 merge predates these two files. Never infer a smaller
+// inventory from missing files. Both layouts still require fresh pins and grants.
+const merged = layout([], []);
+const current = layout(["src/agents/quality-verifier/project/backend-image.ts"],
+  ["src/agents/quality-verifier/project/tests/backend-image.test.ts"]);
+export const { tests: backendTests, definitions } = current;
+
+export function backendInventory(baseCommit: string) {
+  if (typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit)) {
+    throw new TypeError("Invalid reviewed backend revision.");
+  }
+  return baseCommit === "504563d47a25449b6ac62be4c8d52d075e3a9c33" ? merged : current;
+}
+
+// Independent observations are comparisons only. Never promote discovery into the allowlist.
+export function validateBackendInventory(baseCommit: string, compiler: readonly string[], tests: readonly string[]) {
+  const expected = backendInventory(baseCommit);
+  const matches = (actual: readonly string[], paths: readonly string[]) => Array.isArray(actual) &&
+    actual.length === paths.length && Object.getPrototypeOf(actual) === Array.prototype &&
+    Reflect.ownKeys(actual).length === paths.length + 1 && actual.every(path => typeof path === "string") &&
+    isDeepStrictEqual([...actual].sort(comparePaths), paths);
+  if (!matches(compiler, expected.compiler) || !matches(tests, expected.tests)) {
+    throw new TypeError("Unreviewed backend compiler or regression inventory.");
+  }
+}

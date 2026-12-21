@@ -2,16 +2,14 @@ import { isDeepStrictEqual } from "node:util";
 import { sha256 } from "../../code-repair/workspace.js";
 import { parseIntObjective } from "../../parse-int-policy.js";
 import type { SourceEntry, SourceManifest } from "../shared/manifest.js";
-import { backendSources, backendTests, definitions, dependencies, repairTarget } from "./backend-inventory.js";
+import { backendInventory, backendSources, dependencies, repairTarget } from "./backend-inventory.js";
 import { compareDigests, isDigest, prepareCheckPolicy, uniqueDigests } from "./policy.js";
 
 export const backendRepository = "shadow0378/codeguardian-ai";
 export const backendLimits = Object.freeze({ files: 256, fileBytes: 128 * 1024, treeBytes: 4 * 1024 * 1024,
   depth: 16, entries: 512, preparationMs: 60_000 });
-const kind = "codeguardian-backend/v1";
-const trustedPaths = [...definitions, ...dependencies].sort(compareDigests);
+const kind = "codeguardian-backend/v2";
 const compilation = Object.freeze(["tsc", "--noEmit"]);
-const regression = Object.freeze(["node", "--import", "tsx", "--test", "--test-concurrency=2", ...backendTests]);
 
 /** Independent host review, never a candidate inventory or a workflow payload. */
 export interface BackendReview {
@@ -40,7 +38,7 @@ function pins(files: readonly SourceEntry[], paths: readonly string[]) {
   }));
 }
 
-function reviewedCases(cases: BackendReview["cases"]) {
+function reviewedCases(cases: BackendReview["cases"], backendTests: readonly string[]) {
   if (!Array.isArray(cases) || cases.length !== backendTests.length) invalid();
   let count = 0;
   return backendTests.map((path, index) => {
@@ -56,25 +54,27 @@ function reviewedCases(cases: BackendReview["cases"]) {
 // Pin BEFORE requesting a repair. A structural-only or synthetic suite cannot opt into this read scope.
 export function prepareBackend(review: BackendReview) {
   const { repository, baseCommit, baseline, trusted, cases, harnessDigest, timeoutMs } = review;
-  if (repository !== backendRepository || typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) ||
-      !isDigest(harnessDigest) || !isDeepStrictEqual(review, { repository, baseCommit, baseline, trusted, cases, harnessDigest, timeoutMs })) invalid();
+  if (repository !== backendRepository || !isDigest(harnessDigest) ||
+      !isDeepStrictEqual(review, { repository, baseCommit, baseline, trusted, cases, harnessDigest, timeoutMs })) invalid();
 
   const { inventoryDigest, digest } = baseline;
   const files = pins(baseline.files, backendSources);
   const expected = Object.freeze({ kind: "source-manifest/v1", inventoryDigest, files, digest } as const);
   if (!isDigest(inventoryDigest) || !isDigest(digest) || !isDeepStrictEqual(expected, baseline)) invalid();
-  const inputs = pins(trusted, trustedPaths);
+  const { compiler, definitions, tests: backendTests } = backendInventory(baseCommit);
+  const inputs = pins(trusted, [...definitions, ...dependencies].sort(compareDigests));
   const all = [...files, ...inputs];
   const bytes = all.reduce((total, entry) => total + entry.size, 0);
   if (all.length > backendLimits.files || bytes > backendLimits.treeBytes ||
       new Set(all.map(entry => entry.path.toLowerCase())).size !== all.length) invalid();
 
-  const tests = reviewedCases(cases);
+  const tests = reviewedCases(cases, backendTests);
+  const regression = Object.freeze(["node", "--import", "tsx", "--test", "--test-concurrency=2", ...backendTests]);
   const byPath = new Map(inputs.map(entry => [entry.path, entry.digest]));
   const hashes = (paths: readonly string[]) => paths.map(path => [path, byPath.get(path)]);
   const dependencyDigest = sha256(JSON.stringify([kind, "dependencies", hashes(dependencies)]));
   const definitionsDigest = sha256(JSON.stringify([kind, "definitions", hashes(definitions), harnessDigest,
-    compilation, regression, tests]));
+    compilation, compiler, regression, tests]));
   const { policyDigest, inventory, checks } = prepareCheckPolicy({ dependencyDigest, definitionsDigest,
     testIds: tests.flatMap(([, ids]) => ids), timeoutMs });
   const suiteHash = sha256(JSON.stringify([kind, repository, baseCommit, inventoryDigest, digest,

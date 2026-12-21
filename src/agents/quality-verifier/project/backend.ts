@@ -20,7 +20,8 @@ const excludedTrees = new Set([".agents", ".omega", "docs", "frontend"]);
 const excludedFiles = new Set([".env.example", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "omega.blueprint.json",
   "omega.capabilities.json", "omega.eval.json", "omega.simulation.json", "omega.workflow.json", "scripts/diagnose-verification.ps1",
   "src/agents/quality-verifier/project/README.md", "src/agents/quality-verifier/shared/README.md",
-  "src/agents/quality-verifier/sonar/README.md", "src/integrations/email/README.md", "src/server/README.md", "src/workflow/README.md"]);
+  "src/agents/quality-verifier/sonar/README.md", "src/agents/quality-verifier/sonar/ACQUISITION.md",
+  "src/agents/quality-verifier/sonar/SCANNER.md", "src/integrations/email/README.md", "src/server/README.md", "src/workflow/README.md"]);
 
 function reject(): never {
   throw new VerificationFailure("INVALID_BACKEND_INPUT", "Cannot establish an authorized immutable backend pair.");
