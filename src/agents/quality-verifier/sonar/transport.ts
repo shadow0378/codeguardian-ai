@@ -12,23 +12,24 @@ type Head = { readonly status: "ready"; readonly operationDigest: string; readon
   readonly analysisId: string | null };
 type Task = { readonly destination: Destination; readonly reply: Extract<MockReply, { taskId: string }> & {
   readonly status: "pending" | "processing" | "completed" | "failed" | "cancelled" } };
-interface Capture {
+type Analysis = Omit<MockAnalysis, "otherFindings">;
+export interface Capture<A = Analysis> {
   readonly status: "synthetic-capture/v1";
   readonly operationDigest: string;
   readonly snapshot: MockMainSnapshot;
-  readonly analysis: Omit<MockAnalysis, "otherFindings">;
+  readonly analysis: A;
   readonly pageCount: number;
   readonly pages: readonly { readonly index: number; readonly analysisId: string; readonly findings: readonly string[] }[];
 }
 
-export interface EvidenceTransport {
+export interface EvidenceTransport<A = Analysis> {
   // Unsupported unless the host can attribute the whole export, main history and complete evidence.
   head(command: Command<"submit">, destination: Destination, signal: AbortSignal): Promise<Head | Unavailable>;
   poll(command: Command<"poll">, destination: Destination, signal: AbortSignal): Promise<Task | Unavailable>;
-  capture(command: Command<"retrieve">, destination: Destination, signal: AbortSignal): Promise<Capture | Unavailable>;
+  capture(command: Command<"retrieve">, destination: Destination, signal: AbortSignal): Promise<Capture<A> | Unavailable>;
 }
 
-export async function checkHead(transport: EvidenceTransport, command: Command<"submit">,
+export async function checkHead(transport: Pick<EvidenceTransport, "head">, command: Command<"submit">,
                                 destination: Destination, signal: AbortSignal) {
   const head = await transport.head(command, destination, signal);
   if (head.status !== "ready" || !fields(head, "status", "operationDigest", "destination", "analysisId") ||
@@ -37,7 +38,7 @@ export async function checkHead(transport: EvidenceTransport, command: Command<"
   return head.analysisId;
 }
 
-function collect(capture: Capture, id: string) {
+export function collect(capture: Capture<Pick<MockAnalysis, "otherFindingCount">>, id: string) {
   const { pageCount, pages, analysis } = capture;
   if (!Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > 10_000 || !Array.isArray(pages) ||
       pages.length !== pageCount || !analysis || "otherFindings" in analysis ||
