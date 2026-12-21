@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { unifiedDiff } from "@future-agi/omega-core";
 import { sha256 } from "../../../code-repair/workspace.js";
 import { bindSourcePair } from "../../shared/binding.js";
@@ -6,6 +7,8 @@ import { prepareMockAcquisition, type MockAcquisitionInput, type MockApproval } 
 import { prepareMockBinding } from "../binding.js";
 import type { MockAnalysis, MockPlan } from "../evidence.js";
 import { createMockAcquirer, type MockClock, type MockCommand, type MockProvider, type MockReply } from "../lifecycle.js";
+import { createMockScannerAcquirer, type MockMainSnapshot, type MockScannerProvider } from "../main-context.js";
+import { prepareScannerPair, verificationDestination } from "../scanner.js";
 import { fixture } from "./fixtures.js";
 
 // Test-only clock: advance logical time without sleeping, including during a hung response.
@@ -74,4 +77,45 @@ export function simulation(context?: MockPlan["destination"]["context"], runId?:
     return provider.respond(command, signal);
   } }, clock);
   return { input, approval, request, run, provider, observations, calls, clock };
+}
+
+export const pins = { scannerDigest: sha256("fixture scanner"), settingsDigest: sha256("fixture settings") };
+
+export function scannerFixture(runId?: string) {
+  const fixture = simulation({ kind: "branch", id: "main" }, runId);
+  const initial = fixture.input;
+  const repository = "shadow0378/codeguardian-ai";
+  const original = { ...initial.plan.original, organization: "shadow0378", project: "shadow0378_codeguardian-ai" };
+  const destination = verificationDestination(pins, initial.baseline.manifest.inventoryDigest);
+  const target = { ...initial.plan.target, repository };
+  const plan = { ...initial.plan, target, original, destination };
+  const prepared = prepareMockBinding(plan)!;
+  const { baseCommit, workflowRunId, taskId, retryCount, patchRef, policyDigest } = prepared.binding;
+  const binding = bindSourcePair({ repository, baseCommit, workflowRunId, taskId, retryCount, patchRef, policyDigest,
+    filePath: original.filePath }, initial.inventory, initial.baseline.files, initial.candidate.files);
+  const input = { ...initial, plan, binding, project: { ...initial.project, binding: prepared.binding } };
+  const pair = prepareScannerPair(input, pins)!;
+  const approval = { ...fixture.approval, requestDigest: pair.requestDigest };
+  const { provider, clock, observations } = fixture;
+  function snapshot(phase: MockAnalysis["phase"]): MockMainSnapshot {
+    const analysis = observations[phase];
+    Object.assign(analysis, { destination: structuredClone(destination), bindingDigest: prepared.digest });
+    return { kind: "mock-main-snapshot/v1", inputDigest: pair[phase].digest, scannerTaskId: analysis.taskId,
+      previousAnalysisId: phase === "baseline" ? null : observations.baseline.analysisId,
+      headBeforeRead: analysis.analysisId, headAfterRead: analysis.analysisId, issuesAnalysisId: analysis.analysisId,
+      gateAnalysisId: analysis.analysisId, scope: "overall", targetMatches: 1, capturedAt: analysis.completedAt };
+  }
+  const snapshots = { baseline: snapshot("baseline"), candidate: snapshot("candidate") };
+  const calls: MockCommand[] = [];
+  const simulated: MockScannerProvider = {
+    kind: "simulated-main-scanner/v1",
+    async respond(command, descriptor, signal) {
+      calls.push(command);
+      assert.deepEqual(descriptor, pair[command.phase]);
+      const reply = await provider.respond(command, signal);
+      return reply.status === "evidence" ? { ...reply, snapshot: snapshots[command.phase] } : reply;
+    }
+  };
+  const run = createMockScannerAcquirer(simulated, clock);
+  return { input, pair, approval, observations, snapshots, calls, run, simulated, clock };
 }

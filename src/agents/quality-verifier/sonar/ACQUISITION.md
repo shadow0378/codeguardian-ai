@@ -1,6 +1,6 @@
 # Phase 7E-C2B — offline acquisition lifecycle
 
-This is a simulation of a paired analysis, **not** a scanner, uploader, Cloud API contract, permission grant or production verifier. The only provider implementation lives in `tests/simulation.ts`. No workflow, project executor or reporting code calls it.
+This is a simulation of a paired analysis, **not** a scanner, uploader, Cloud API contract, permission grant or production verifier. The original fixture lives in `tests/simulation.ts`; the [controlled adapter](SCANNER.md) also uses this lifecycle with injected doubles only. No workflow, project executor or reporting code calls it.
 
 ## Interfaces and source boundary
 

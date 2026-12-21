@@ -86,7 +86,9 @@ export function createMockScannerAcquirer(provider: MockScannerProvider, clock: 
       const result = await acquire(input, approval, cancel);
       // Another attempt cannot safely reuse main while an unaccounted-for task could still publish.
       const last = result.trace.at(-1)?.step;
-      interrupted = result.state !== "failed" && (last === "submission-requested" || last === "submitted" ||
+      const notStarted = result.state !== "evaluated" && (result.reason === "SCANNER_INPUT_REJECTED" ||
+        result.reason === "CREDENTIAL_UNAVAILABLE" || result.reason === "CAPABILITY_UNAVAILABLE");
+      interrupted = !notStarted && result.state !== "failed" && (last === "submission-requested" || last === "submitted" ||
         last === "pending" || last === "processing");
       return result;
     } finally {
