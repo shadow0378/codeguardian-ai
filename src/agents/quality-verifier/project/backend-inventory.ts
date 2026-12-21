@@ -79,23 +79,28 @@ function layout(extraSupport: string[], extraTests: string[]) {
   return Object.freeze({ tests, definitions, compiler });
 }
 
-// Only the exact PR #30 merge selects the layout before PR #31 and C4B.
-// Never infer a smaller inventory from missing files. Both layouts need fresh pins and grants.
+// Only exact historical merge IDs select older layouts. Never infer one from missing files.
 const merged = layout([], []);
-const current = layout([
+const controlledSupport = [
   "src/agents/quality-verifier/project/backend-image.ts",
   ...modules("src/agents/quality-verifier/sonar", "controlled", "transport")
-], [
+];
+const controlledTests = [
   "src/agents/quality-verifier/project/tests/backend-image.test.ts",
   "src/agents/quality-verifier/sonar/tests/controlled.test.ts"
-]);
+];
+const controlled = layout(controlledSupport, controlledTests);
+const current = layout([...controlledSupport, "src/agents/quality-verifier/project/backend-staging.ts"],
+  [...controlledTests, "src/agents/quality-verifier/project/tests/backend-staging.test.ts"]);
 export const { tests: backendTests, definitions } = current;
 
 export function backendInventory(baseCommit: string) {
   if (typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit)) {
     throw new TypeError("Invalid reviewed backend revision.");
   }
-  return baseCommit === "504563d47a25449b6ac62be4c8d52d075e3a9c33" ? merged : current;
+  if (baseCommit === "504563d47a25449b6ac62be4c8d52d075e3a9c33") return merged;
+  if (baseCommit === "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7") return controlled;
+  return current;
 }
 
 // Independent observations are comparisons only. Never promote discovery into the allowlist.
