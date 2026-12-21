@@ -81,6 +81,7 @@ test("refuse path substitutions, missing or duplicate tests, unsafe inputs and r
 for (const algorithm of ["sha1", "sha256"] as const) {
   test(`fresh ${algorithm} approval reconstructs exactly one edit and yields no execution or Sonar verdict`, async t => {
     const { host, input, git } = await backendFixture(t, { algorithm, retry: algorithm === "sha1" ? 0 : 1 });
+    assert.match(git.commit.id, algorithm === "sha1" ? /^[0-9a-f]{40}$/ : /^[0-9a-f]{64}$/);
     const blob = git.blobs.get(repairTarget)!;
     const stored = await readFile(blob);
     const controller = new AbortController();
@@ -135,7 +136,7 @@ test("neither a change nor a prior approval substitutes for the matching scanner
     await refuse({ artifact: { ...artifact, ...change } });
   }
   await refuse({}, { ...input, run: { ...input.run, repository: "different/repo" } });
-  await refuse({}, { ...input, run: { ...input.run, baseCommit: "f".repeat(40) } });
+  await refuse({}, { ...input, run: { ...input.run, baseCommit: "f".repeat(input.run.baseCommit.length) } });
   await refuse({}, { ...input, run: { ...input.run, workflowRunId: "other-run" } });
   await refuse({}, { ...input, task: { ...input.task, retryCount: 1 } });
   await refuse({}, { ...input, task: { ...input.task, issue: { ...input.task.issue, filePath: backendTests[0] } } });

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,7 +6,7 @@ import type { TestContext } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { deflateSync } from "node:zlib";
 import { authorizeRevision, scanBinding, type RevisionHost } from "../../../../workflow/authorization.js";
-import { finding, reviewedInput, target } from "../../../../workflow/tests/revision-fixture.js";
+import { finding, gitObjectStore, reviewedInput, target } from "../../../../workflow/tests/revision-fixture.js";
 import { PatchStore } from "../../../code-repair/patch.js";
 import { sha256 } from "../../../code-repair/workspace.js";
 import { classify, makeTask } from "../../../task-planner/policy.js";
@@ -56,26 +55,31 @@ interface Options {
   retry?: number;
 }
 
-// Actual Git loose-object wire format, including intentionally malformed trees.
-// No checkout, Git subprocess, repository bytes, project scripts or repair agent.
-async function objects(t: TestContext, entries: Entry[], algorithm = "sha1") {
+// Write SHA-256 loose objects directly so even intentionally malformed trees reach the reader.
+// Only the legacy compatibility case needs Git's isolated SHA-1 object store.
+async function objects(t: TestContext, entries: Entry[], algorithm: Options["algorithm"] = "sha256") {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "guardian-backend-")));
   t.after(() => rm(temp, { recursive: true, force: true }));
-  const root = join(temp, "objects");
+  const legacy = algorithm === "sha1" ? await gitObjectStore(t, algorithm) : undefined;
+  const root = legacy?.root ?? join(temp, "objects");
   const runRoot = join(temp, "runs");
   await mkdir(runRoot);
   const blobs = new Map<string, string>();
-  const stored = new Set<string>();
-  async function store(kind: string, body: Uint8Array) {
-    const bytes = Buffer.concat([Buffer.from(`${kind} ${body.length}\0`), body]);
-    const id = createHash(algorithm).update(bytes).digest("hex");
+  const stored = new Map<string, { id: string; file: string }>();
+  async function writeSha256(id: string, bytes: Buffer) {
     const file = join(root, id.slice(0, 2), id.slice(2));
-    if (!stored.has(id)) {
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, deflateSync(bytes), { flag: "wx" });
-      stored.add(id);
-    }
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, deflateSync(bytes), { flag: "wx" });
     return { id, file };
+  }
+  async function store(kind: "blob" | "tree" | "commit", body: Uint8Array) {
+    const bytes = Buffer.concat([Buffer.from(`${kind} ${body.length}\0`), body]);
+    const digest = sha256(bytes);
+    const cached = stored.get(digest);
+    if (cached) return cached;
+    const object = legacy ? await legacy.store(kind, Buffer.from(body)) : await writeSha256(digest, bytes);
+    stored.set(digest, object);
+    return object;
   }
   async function tree(prefix: string): Promise<string> {
     const directories = new Set<string>();

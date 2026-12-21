@@ -40,7 +40,7 @@ async function systemGit() {
 }
 
 // Git owns the synthetic object IDs. The independently approved source digest remains SHA-256.
-export async function objects(t: TestContext, source = before, mode = "100644", alias = false, objectFormat = "sha1") {
+export async function gitObjectStore(t: TestContext, objectFormat: string) {
   assert.ok(objectFormat === "sha1" || objectFormat === "sha256");
   const git = await systemGit();
   const repo = await realpath(await mkdtemp(join(tmpdir(), "guardian-git-")));
@@ -57,6 +57,11 @@ export async function objects(t: TestContext, source = before, mode = "100644", 
     await chmod(file, 0o600);
     return { id, file };
   }
+  return { root, store };
+}
+
+export async function objects(t: TestContext, source = before, mode = "100644", alias = false, objectFormat = "sha1") {
+  const { root, store } = await gitObjectStore(t, objectFormat);
   const blob = await store("blob", Buffer.from(source));
   const entry = (prefix: string, id: string) => Buffer.concat([Buffer.from(`${prefix}\0`), Buffer.from(id, "hex")]);
   const leaf = entry(`${mode} number.ts`, blob.id);
