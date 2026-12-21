@@ -42,6 +42,7 @@ export interface RevisionHost {
 export interface RevisionGrant extends Grant {
   readonly offlineFixtureEvidence: ScanEvidence;
   readonly bindingHash: string;
+  readonly expiresAt: number;
   readonly current: () => boolean;
 }
 
@@ -92,5 +93,5 @@ export async function authorizeRevision(host: RevisionHost, input: TaskInput, br
   const bindingHash = sha256(JSON.stringify([scanHash, input.task.retryCount, baseHash,
     policy.suiteHash, tests.length, policy.requireSonar]));
   return { workspace: revisionWorkspace(objectRoot, input, baseHash, current), tests, requireSonar: policy.requireSonar,
-    offlineFixtureEvidence: evidence, bindingHash, current };
+    offlineFixtureEvidence: evidence, bindingHash, expiresAt, current };
 }
