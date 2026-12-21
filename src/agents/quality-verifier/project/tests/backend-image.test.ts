@@ -49,10 +49,31 @@ test("reviewed scope matches the TypeScript project and all backend test entries
   const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
     .map(name => `src/${name.replaceAll("\\", "/")}`);
   validateBackendInventory(revision, compiler, tests);
-  assert.equal(compiler.length, 164);
-  assert.equal(tests.length, 47);
+  assert.equal(compiler.length, 166);
+  assert.equal(tests.length, 48);
+  assert.equal(backendSources.length, 67);
   assert.ok(backendSources.includes(repairTarget));
   assert.ok(!backendSources.some(path => /backend-image|sonar\/(scanner|acquisition|main-context|lifecycle|controlled|transport)\.ts/.test(path)));
+});
+
+const stagingPaths = ["src/agents/quality-verifier/project/backend-staging.ts",
+  "src/agents/quality-verifier/project/tests/backend-staging.test.ts"];
+
+test("PR #32 retains controlled Sonar and its exact pre-staging profile without accepting a downgrade", () => {
+  const commit = "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7";
+  const { compiler, tests } = backendInventory(commit);
+  assert.equal(compiler.length, 164);
+  assert.equal(tests.length, 47);
+  assert.ok(tests.includes("src/agents/quality-verifier/sonar/tests/controlled.test.ts"));
+  assert.deepEqual(backendInventory(revision).compiler.filter(path => !compiler.includes(path)), stagingPaths);
+  assert.ok(stagingPaths.every(path => !backendSources.includes(path)));
+  const review = reviewFor(commit);
+  const historical = { ...review, trusted: review.trusted.filter(pin => !stagingPaths.includes(pin.path)),
+    cases: review.cases.filter(row => !stagingPaths.includes(row.path)) };
+  assert.deepEqual(prepareBackend(historical).regression.slice(5), tests);
+  assert.throws(() => prepareBackend(review));
+  assert.throws(() => prepareBackend({ ...historical, baseCommit: revision }));
+  assert.throws(() => validateBackendInventory(revision, compiler, tests));
 });
 
 test("only the PR #30 merge admits the pre-preparation layout, including scanner support and regressions", () => {
@@ -64,6 +85,7 @@ test("only the PR #30 merge admits the pre-preparation layout, including scanner
   const review = reviewFor(merge);
   assert.throws(() => prepareBackend(review));
   const addedSinceMerge = new Set([
+    ...stagingPaths,
     "src/agents/quality-verifier/project/backend-image.ts", "src/agents/quality-verifier/project/tests/backend-image.test.ts",
     "src/agents/quality-verifier/sonar/controlled.ts", "src/agents/quality-verifier/sonar/transport.ts",
     "src/agents/quality-verifier/sonar/tests/controlled.test.ts"

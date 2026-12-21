@@ -48,6 +48,8 @@ type Entry = SourceFile & { mode?: string };
 interface Options {
   algorithm?: "sha1" | "sha256";
   tsconfig?: string;
+  imageContext?: readonly SourceFile[];
+  baselineDigest?: string;
   tree?: (entries: Entry[]) => void;
   before?: string;
   after?: string;
@@ -109,10 +111,13 @@ async function objects(t: TestContext, entries: Entry[], algorithm: Options["alg
 
 export async function backendFixture(t: TestContext, options: Options = {}) {
   const { before = original, after = edited, line = 2, retry = 0 } = options;
-  const entries: Entry[] = [...sources(before), ...support(options.tsconfig)];
+  const pinned = support(options.tsconfig).map(file => options.imageContext?.find(row => row.path === file.path) ?? file);
+  const entries: Entry[] = [...sources(before), ...pinned];
   options.tree?.(entries);
   const git = await objects(t, entries, options.algorithm);
-  const review = reviewFor(git.commit.id, before, options.tsconfig);
+  const base = reviewFor(git.commit.id, before, options.tsconfig);
+  const review = { ...base, baseline: { ...base.baseline, digest: options.baselineDigest ?? base.baseline.digest },
+    trusted: pinned.map(({ path, bytes }) => ({ path, size: bytes.length, digest: sha256(bytes) })) };
   const policy = { suiteHash: prepareBackend(review).suiteHash, requireSonar: true };
   const run = { ...reviewedInput().run, repository: backendRepository, baseCommit: git.commit.id };
   const row = { ...finding, issue: { ...finding.issue, filePath: repairTarget, line } };
