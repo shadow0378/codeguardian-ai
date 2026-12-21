@@ -3,7 +3,13 @@ import { parseIntObjective } from "../../../parse-int-policy.js";
 import { prepareMockBinding } from "../binding.js";
 import type { MockAnalysis, MockEvidence, MockPlan } from "../evidence.js";
 
-export function fixture(context: MockPlan["destination"]["context"] = { kind: "branch", id: "fixture/isolated" }) {
+export function fixture(
+  suppliedContext?: MockPlan["destination"]["context"]
+) {
+  const context: MockPlan["destination"]["context"] =
+    suppliedContext === undefined
+      ? { kind: "branch", id: "fixture/isolated" }
+      : suppliedContext;
   const occurrence = { rule: "typescript:S7773", filePath: "src/number.ts", line: 3,
     occurrenceDigest: sha256("fixture:global-parseInt-occurrence") } as const;
   const plan: MockPlan = {
