@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { TestContext } from "node:test";
+import { isDeepStrictEqual } from "node:util";
+import { deflateSync } from "node:zlib";
+import { authorizeRevision, scanBinding, type RevisionHost } from "../../../../workflow/authorization.js";
+import { finding, reviewedInput, target } from "../../../../workflow/tests/revision-fixture.js";
+import { PatchStore } from "../../../code-repair/patch.js";
+import { sha256 } from "../../../code-repair/workspace.js";
+import { classify, makeTask } from "../../../task-planner/policy.js";
+import { createSourceManifest, type SourceFile } from "../../shared/manifest.js";
+import type { BackendHost } from "../backend.js";
+import { backendSources, backendTests, definitions, dependencies, repairTarget } from "../backend-inventory.js";
+import { backendRepository, prepareBackend, type BackendReview } from "../backend-profile.js";
+import { compareDigests as comparePaths } from "../policy.js";
+
+export const original = "const digits = 'café42';\r\nexport const n = parseInt(digits[4], 10);\r\n";
+export const edited = "const digits = 'café42';\r\nexport const n = Number.parseInt(digits[4], 10);\r\n";
+export const peer = "src/types.ts";
+const trusted = [...definitions, ...dependencies].sort(comparePaths);
+
+export function sources(text = original) {
+  return backendSources.map(path => ({ path, bytes: Buffer.from(path === repairTarget ? text :
+    path === peer ? "\ufeffexport const value = 'é';\r\n" : "export {};\n") }));
+}
+
+const compiler = JSON.stringify({ compilerOptions: { strict: true, noEmit: true, skipLibCheck: true, types: ["node"],
+  target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext" },
+  include: ["quickstart.ts", "tools.ts", "skills.ts", "scripts/**/*.ts", "src/**/*.ts"] });
+
+function support(tsconfig = compiler) {
+  const files = new Map([["tsconfig.json", tsconfig], ["package.json", '{"name":"codeguardian-ai","type":"module"}'],
+    ["package-lock.json", '{"name":"codeguardian-ai","lockfileVersion":3}'], ["omega.agent.json", "{}"]]);
+  return trusted.map(path => ({ path, bytes: Buffer.from(files.get(path) ??
+    (backendTests.includes(path) ? "// Reviewed regression test.\n" : "// Reviewed support input.\n")) }));
+}
+
+export function reviewFor(baseCommit: string, text = original, tsconfig = compiler): BackendReview {
+  return { repository: backendRepository, baseCommit, baseline: createSourceManifest(backendSources, sources(text)),
+    trusted: support(tsconfig).map(({ path, bytes }) => ({ path, size: bytes.length, digest: sha256(bytes) })),
+    cases: backendTests.map(path => ({ path, ids: [sha256(`${path}:case-1`)] })),
+    harnessDigest: sha256("fixture definitions only"), timeoutMs: 10_000 };
+}
+
+type Entry = SourceFile & { mode?: string };
+interface Options {
+  algorithm?: "sha1" | "sha256";
+  tsconfig?: string;
+  tree?: (entries: Entry[]) => void;
+  before?: string;
+  after?: string;
+  line?: number;
+  retry?: number;
+}
+
+// Actual Git loose-object wire format, including intentionally malformed trees.
+// No checkout, Git subprocess, repository bytes, project scripts or repair agent.
+async function objects(t: TestContext, entries: Entry[], algorithm = "sha1") {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "guardian-backend-")));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = join(temp, "objects");
+  const runRoot = join(temp, "runs");
+  await mkdir(runRoot);
+  const blobs = new Map<string, string>();
+  const stored = new Set<string>();
+  async function store(kind: string, body: Uint8Array) {
+    const bytes = Buffer.concat([Buffer.from(`${kind} ${body.length}\0`), body]);
+    const id = createHash(algorithm).update(bytes).digest("hex");
+    const file = join(root, id.slice(0, 2), id.slice(2));
+    if (!stored.has(id)) {
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, deflateSync(bytes), { flag: "wx" });
+      stored.add(id);
+    }
+    return { id, file };
+  }
+  async function tree(prefix: string): Promise<string> {
+    const directories = new Set<string>();
+    const rows: { key: string; bytes: Buffer }[] = [];
+    function add(mode: string, name: string, id: string) {
+      rows.push({ key: mode === "40000" ? `${name}/` : name,
+        bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")]) });
+    }
+    for (const { path, bytes, mode } of entries) {
+      if (!path.startsWith(prefix)) continue;
+      const name = path.slice(prefix.length);
+      if (name.includes("/")) directories.add(name.split("/")[0]);
+      else {
+        const blob = await store("blob", bytes);
+        blobs.set(path, blob.file);
+        add(mode ?? "100644", name, blob.id);
+      }
+    }
+    for (const dir of directories) add("40000", dir, await tree(`${prefix}${dir}/`));
+    rows.sort((a, b) => comparePaths(a.key, b.key));
+    return (await store("tree", Buffer.concat(rows.map(row => row.bytes)))).id;
+  }
+  const who = "Fixture <fixture@example.invalid> 1700000000 +0000";
+  const commit = await store("commit", Buffer.from(`tree ${await tree("")}\nauthor ${who}\ncommitter ${who}\n\nFixture\n`));
+  return { root, runRoot, blobs, commit };
+}
+
+export async function backendFixture(t: TestContext, options: Options = {}) {
+  const { before = original, after = edited, line = 2, retry = 0 } = options;
+  const entries: Entry[] = [...sources(before), ...support(options.tsconfig)];
+  options.tree?.(entries);
+  const git = await objects(t, entries, options.algorithm);
+  const review = reviewFor(git.commit.id, before, options.tsconfig);
+  const policy = { suiteHash: prepareBackend(review).suiteHash, requireSonar: true };
+  const run = { ...reviewedInput().run, repository: backendRepository, baseCommit: git.commit.id };
+  const row = { ...finding, issue: { ...finding.issue, filePath: repairTarget, line } };
+  const planned = classify(row.issue, row.rule);
+  if (typeof planned === "string") throw new Error("Invalid fixture.");
+  const task = { ...makeTask(run, planned), retryCount: retry, status: retry ? "retrying" as const : "pending" as const };
+  const input = { run, task };
+  const evidence = { run, verification: "verified" as const, revision: git.commit.id, branch: target.branch,
+    analyzedAt: run.startedAt, findings: [row] };
+  const scanHash = scanBinding(input, evidence);
+  assert.ok(scanHash);
+  const store = new PatchStore();
+  const change = store.publish(input, before, after, "Synthetic qualification", false, () => {});
+  const baseHash = sha256(before);
+  const revision: RevisionHost = {
+    repository: backendRepository, objectRoot: git.root, policy,
+    tests: [() => assert.fail("D2 cannot execute a test")],
+    async approve(request) {
+      if (!isDeepStrictEqual(request.input, input) ||
+          (request.stage === "verify" && !isDeepStrictEqual(request.candidate, change))) return;
+      return { ...request, approved: true, expiresAt: Date.now() + 60_000, baseHash, evidence, policy };
+    }
+  };
+  const grant = await authorizeRevision(revision, input, target.branch, scanHash, undefined, new AbortController().signal);
+  assert.ok(grant);
+  const host: BackendHost = { revision, runRoot: git.runRoot, scanHash, branch: target.branch, review,
+    resolvePatch: store.resolve, artifact: { filePath: repairTarget, baseHash, requireSonar: true,
+      taskId: task.taskId, retryCount: retry, patchRef: change.patchRef, bindingHash: grant.bindingHash } };
+  return { host, input: structuredClone({ ...input, change }), git, patch: store.resolve(change.patchRef)! };
+}
