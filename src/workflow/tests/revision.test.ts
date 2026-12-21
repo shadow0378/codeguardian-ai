@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { appendFile, link, readFile, rename, symlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { appendFile, link, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { deflateSync } from "node:zlib";
 import { sha256 } from "../../agents/code-repair/index.js";
-import { revisionWorkspace } from "../revision.js";
+import { readRevisionObject, revisionRoot, revisionWorkspace } from "../revision.js";
 import { before, objects, path, reviewedInput } from "./revision-fixture.js";
 
 const signal = new AbortController().signal;
@@ -25,6 +26,28 @@ for (const algorithm of ["sha1", "sha256"]) {
     assert.deepEqual(await readFile(git.blob.file), original);
   });
 }
+
+test("a matching Git object ID cannot substitute for the requested object kind", async t => {
+  const { root, tree, blob } = await objects(t);
+  await assert.rejects(readRevisionObject(root, tree.id, "blob", signal), { code: "UNSAFE_WORKSPACE" });
+  await assert.rejects(readRevisionObject(root, blob.id, "tree", signal), { code: "UNSAFE_WORKSPACE" });
+});
+
+test("a correctly hashed commit still requires one full-width root tree and a header boundary", async t => {
+  const { root, tree, commit } = await objects(t, before, "100644", false, "sha256");
+  const text = (await readRevisionObject(root, commit.id, "commit", signal)).toString("utf8");
+  for (const malformed of [`tree ${tree.id}\n${text}`, text.replace(tree.id, tree.id.slice(0, 40)), text.replace("\n\n", "\n")]) {
+    // Write directly so Git cannot reject the malformed header before the reader sees it.
+    const body = Buffer.from(malformed);
+    const raw = Buffer.concat([Buffer.from(`commit ${body.length}\0`), body]);
+    const id = sha256(raw);
+    const dir = join(root, id.slice(0, 2));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, id.slice(2)), deflateSync(raw), { flag: "wx" });
+    assert.deepEqual(await readRevisionObject(root, id, "commit", signal), body);
+    await assert.rejects(revisionRoot(root, id, signal), { code: "UNSAFE_WORKSPACE" });
+  }
+});
 
 test("an approved digest cannot substitute for Git membership, and vice versa", async t => {
   const git = await objects(t);
