@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { bounded } from "../../../workflow/limits.js";
+import { reviewedBaseline } from "../project/backend-profile.js";
 import { isDigest } from "../project/policy.js";
+import { authorizeBaseline, type BaselineAuthority } from "./authorization.js";
+import { claimBaseline } from "./claims.js";
 import { validateSourceManifest, type SourceManifest } from "../shared/manifest.js";
 import { canonicalDigest, fields, identifier, inventory, timestamp } from "./binding.js";
 import { invocation, stagedFiles, submittedTask, type ScannerExit, type ScannerInvocation, type ScannerStage } from "./controlled.js";
@@ -82,7 +85,7 @@ export interface MockBaselineHost {
 
 const offline = { kind: "mock-baseline-observation/v1", verified: false, externalConfirmation: false,
   candidateAnalyzed: false, repairVerified: false } as const;
-type Failure = "disabled" | "invalid-request" | "unauthorized" | "expired" | "replayed" | "cancelled" |
+type Failure = "disabled" | "claim-unavailable" | "invalid-request" | "unauthorized" | "expired" | "replayed" | "cancelled" |
   "source-rejected" | "cleanup-unconfirmed" | "unsupported-configuration" | "submission-uncertain" | "analysis-failed" |
   "attribution-unavailable" | "incomplete-evidence" | "inconsistent-scope";
 export type BaselineResult = typeof offline & (
@@ -150,8 +153,38 @@ function evaluate(request: BaselineRequest, observation: Observation, capture: C
     evidenceDigest: canonicalDigest({ operationDigest, snapshot, analysis, findings }) };
 }
 
-/** One owner per isolated main context. Claims are in memory only; interruption never implies non-submission. */
+/** Original simulation fixtures only. Mock approvals cannot enter the authorized handoff. */
 export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost | MockHandoffHost) {
+  const observe = observer(clock, host);
+  return (review: BaselineReview, approval?: MockBaselineApproval, cancel?: AbortSignal) => observe(review, approval, cancel);
+}
+
+interface Admission {
+  readonly authority: BaselineAuthority;
+  claim?: ReturnType<typeof claimBaseline>;
+  attempted?: boolean;
+}
+
+/** Trusted host entry point. Still simulation only; no candidate, credential, process or network capability. */
+export function createAuthorizedBaselineObserver(clock: MockClock, host: MockHandoffHost, authority: BaselineAuthority) {
+  const observe = observer(clock, host);
+  return async (review: BaselineReview, cancel?: AbortSignal): Promise<BaselineResult> => {
+    if (host?.mode !== "simulated-baseline-handoff/v1" || !authority) return stopped("unauthorized");
+    const admission: Admission = { authority };
+    const result = await observe(review, undefined, cancel, admission);
+    if (!admission.claim) return result;
+    const complete = result.state === "target-observed" || result.state === "target-absent";
+    const blocked = admission.attempted || result.state === "cleanup-unconfirmed";
+    try {
+      admission.claim.finish(complete ? "complete" : blocked ? "blocked" : "failed");
+    } catch {
+      return stopped("claim-unavailable"); // Never publish without a durable terminal transition.
+    }
+    return result;
+  };
+}
+
+function observer(clock: MockClock, host?: MockBaselineHost | MockHandoffHost) {
   const operations = new Set<string>();
   const tasks = new Set<string>();
   const analyses = new Set<string>();
@@ -159,12 +192,12 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
   let uncertain = false;
   let cleanupFailed = false;
   return async function observe(review: BaselineReview, approval?: MockBaselineApproval,
-                                cancel?: AbortSignal): Promise<BaselineResult> {
+                                cancel?: AbortSignal, admission?: Admission): Promise<BaselineResult> {
     if (host?.mode !== "simulated-baseline-only/v1" && host?.mode !== "simulated-baseline-handoff/v1") return stopped("disabled");
     const request = prepareBaseline(review, host.pins);
     if (!request) return stopped("invalid-request");
-    if (!approval || !fields(approval, "kind", "scope", "requestDigest") || approval.kind !== "mock-baseline-approval/v1" ||
-        approval.scope !== request.scope || approval.requestDigest !== request.requestDigest) return stopped("unauthorized");
+    if (!admission && (!approval || !fields(approval, "kind", "scope", "requestDigest") || approval.kind !== "mock-baseline-approval/v1" ||
+        approval.scope !== request.scope || approval.requestDigest !== request.requestDigest)) return stopped("unauthorized");
     if (active || operations.has(request.operationId)) return stopped("replayed");
     if (cleanupFailed) return stopped("cleanup-unconfirmed");
     if (uncertain) return stopped("submission-uncertain");
@@ -188,10 +221,23 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
         return now;
       }
       guard();
-      operations.add(request.operationId);
-      if (host.mode === "simulated-baseline-handoff/v1" && !matchesHandoff(host, request, review.manifest)) {
+      if (!admission) operations.add(request.operationId);
+      failure = "source-rejected";
+      const manifest = admission ? reviewedBaseline(review.manifest) : review.manifest;
+      if (host.mode === "simulated-baseline-handoff/v1" && !matchesHandoff(host, request, manifest)) {
         return stopped("source-rejected");
       }
+      if (admission) {
+        failure = "unauthorized";
+        if (!await authorizeBaseline(admission.authority, request, signal)) return stopped(failure);
+        guard();
+        failure = "claim-unavailable";
+        admission.claim = claimBaseline(admission.authority.store, request.operationId, request.requestDigest);
+        if (!admission.claim) return stopped("replayed");
+        operations.add(request.operationId);
+        guard();
+      }
+      failure = "attribution-unavailable";
       const { transport } = host;
       const head = Object.freeze({ ...operation, action: "submit" } as const);
       const previous = await bounded(signal, () => checkHead(transport, head, destination, signal));
@@ -202,10 +248,16 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
         let submitted: number;
         let taskId: string | undefined;
         try {
-          if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
+          if (!measure(stage, request, manifest)) return stopped("source-rejected");
           const spec = invocation("baseline", request.buildString ?? undefined);
+          if (admission) {
+            failure = "claim-unavailable";
+            if (!admission.claim) return stopped(failure);
+            admission.claim.check();
+          }
           activeSignal.throwIfAborted();
           submitted = guard();
+          if (admission) admission.attempted = true;
           uncertain = true;
           failure = "submission-uncertain";
           const exit = await bounded(activeSignal, () => stage.simulate(spec, activeSignal));
@@ -213,7 +265,7 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
           taskId = submittedTask(exit, operationDigest, request);
           if (!taskId || tasks.has(taskId)) return stopped("submission-uncertain");
           tasks.add(taskId);
-          if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
+          if (!measure(stage, request, manifest)) return stopped("source-rejected");
         } finally {
           if (stage.dispose() !== "disposed") throw new Error("Unconfirmed cleanup");
         }
@@ -253,8 +305,11 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
         }
         return stopped("incomplete-evidence");
       };
-      if (host.mode === "simulated-baseline-only/v1") return await inspect(host.open(request, signal), signal);
-      const result = await withBaselineSource(host, request, review.manifest, signal, (stage, lease) =>
+      if (host.mode === "simulated-baseline-only/v1") {
+        if (admission) return stopped("unauthorized");
+        return await inspect(host.open(request, signal), signal);
+      }
+      const result = await withBaselineSource(host, request, manifest, signal, (stage, lease) =>
         inspect(stage, lease).catch(() => stopped(failure)));
       if (result === "cleanup-unconfirmed") {
         cleanupFailed = true;
