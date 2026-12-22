@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
 import { sha256 } from "../../../code-repair/workspace.js";
 import { backendSources, repairTarget } from "../../project/backend-inventory.js";
 import { prepareBackend } from "../../project/backend-profile.js";
@@ -9,7 +11,9 @@ import { createBaselineProvider } from "../../project/backend-staging.js";
 import { baselineFixture, original, reviewFor, sources } from "../../project/tests/backend-fixture.js";
 import { createSourceManifest } from "../../shared/manifest.js";
 import type { BaselineSourceView, MockHandoffHost } from "../handoff.js";
-import { createBaselineObserver, prepareBaseline, type BaselineReview, type MockBaselineHost,
+import type { BaselineAuthority, BaselinePermission } from "../authorization.js";
+import { claimBaseline, provisionBaselineClaims, type BaselineClaimStore } from "../claims.js";
+import { createAuthorizedBaselineObserver, createBaselineObserver, prepareBaseline, type BaselineReview, type MockBaselineHost,
   type MockBaselineStage } from "../baseline.js";
 import { verificationDestination } from "../scanner.js";
 import { Clock, pins } from "./simulation.js";
@@ -329,6 +333,91 @@ function handoff(text = lf, baseCommit?: string) {
   return { ...fixture, view, lease, host, observe, run };
 }
 
+async function claimStore(t: TestContext) {
+  const parent = await fs.realpath(await fs.mkdtemp(join(tmpdir(), "guardian-claims-")));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  return provisionBaselineClaims(parent);
+}
+
+// A test-only issuer configured from its own review, never from the request passed to observe().
+function issuer(store: BaselineClaimStore, review: BaselineReview): BaselineAuthority {
+  const { operationId, repository, baseCommit, requestDigest, manifestDigest, notBefore, expiresAt, destination } = prepareBaseline(review, pins)!;
+  const { organization, project, context, scannerDigest, configurationDigest, scopeDigest } = destination;
+  return { store, async verify(permission, challenge) {
+    return { kind: "offline-baseline-permission/v1", purpose: "observe-baseline-once", permission, challenge,
+      operationId, repository, baseCommit, requestDigest, manifestDigest, notBefore, expiresAt, organization, project,
+      branch: context.id, scannerDigest, configurationDigest, scopeDigest,
+      ...(permission === "disclose-source" ? { paths: [...backendSources] } : {}) };
+  } };
+}
+
+test("four independent decisions admit the project provider once; reopening cannot repeat a completed observation", async t => {
+  const store = await claimStore(t);
+  const { git, owner } = await baselineFixture(t, { before: lf });
+  const { clock, host, review, approval, events } = handoff(lf, git.commit.id);
+  host.withBaseline = createBaselineProvider(owner(approval.requestDigest));
+  const authority = issuer(store, review);
+  const verify = t.mock.fn(authority.verify);
+  const result = await createAuthorizedBaselineObserver(clock, host, { store, verify })(review);
+  assert.equal(result.state, "target-observed");
+  assert.equal(result.verified || result.externalConfirmation || result.candidateAnalyzed || result.repairVerified, false);
+  assert.deepEqual(verify.mock.calls.map(call => call.arguments[0]), ["acquire-source", "disclose-source", "execute-scanner", "read-evidence"]);
+  assert.equal(new Set(verify.mock.calls.map(call => call.arguments[1])).size, 4);
+  const reopened = createAuthorizedBaselineObserver(clock, host, issuer(structuredClone(store), review));
+  assert.equal((await reopened(review)).state, "replayed");
+  assert.deepEqual(events, ["head", "scan-double", "poll", "capture"]);
+  assert.throws(() => provisionBaselineClaims(store.parent));
+});
+
+test("no missing permission, stale challenge, unsigned approval or foreign execution can reach preflight", async t => {
+  const store = await claimStore(t);
+  const { clock, host, review, events, approval } = handoff();
+  const { verify } = issuer(store, review);
+  const reject = async (check: BaselineAuthority["verify"]) => {
+    const observe = createAuthorizedBaselineObserver(clock, host, { store, verify: check });
+    assert.equal((await observe(review)).state, "unauthorized");
+  };
+  for (const missing of ["acquire-source", "disclose-source", "execute-scanner", "read-evidence"]) {
+    await reject(async (...args) => args[0] === missing ? undefined : verify(...args));
+  }
+  await reject(async () => approval as unknown as BaselinePermission);
+  await reject(async () => { throw new Error("private issuer failure"); });
+  for (const change of [{ kind: "candidate" }, { purpose: "repair" }, { permission: "acquire-source" }, { challenge: "old" },
+    { operationId: "foreign" }, { repository: "other/repo" }, { baseCommit: "b".repeat(40) }, { manifestDigest: sha256("other") },
+    { requestDigest: sha256("different request") }, { scopeDigest: sha256("scope") }, { configurationDigest: sha256("settings") },
+    { scannerDigest: sha256("scanner") }, { project: "shadow0378_codeguardian-ai" }, { branch: "develop" },
+    { organization: "other" }, { expiresAt: review.notBefore }, { notBefore: review.notBefore - 1 }, { approved: true }]) {
+    await reject(async (...args) => Object.assign({}, await verify(...args), change) as BaselinePermission);
+  }
+  clock.advance(review.expiresAt);
+  assert.equal((await createAuthorizedBaselineObserver(clock, host, { store, verify })(review)).state, "expired");
+  assert.deepEqual(events, []);
+});
+
+test("disclosure requires the exact reviewed projection, not a directory, metadata, support or scanner overrides", async t => {
+  const store = await claimStore(t);
+  const { clock, host, review, events } = handoff();
+  const { verify } = issuer(store, review);
+  for (const change of [{ paths: backendSources.slice(1) }, { paths: [...backendSources].reverse() }, { cwd: "." },
+    { credentials: true }, { stage: "private" }, { properties: {} }, ...[".env", "credentials.json", "tsconfig.json",
+      "tests/fixture.ts", "src/unreviewed.ts", "sonar-project.properties"].map(path => ({ paths: [...backendSources, path] }))]) {
+    const observe = createAuthorizedBaselineObserver(clock, host, { store, async verify(...args) {
+      const decision = await verify(...args);
+      return args[0] === "disclose-source" ? Object.assign({}, decision, change) as BaselinePermission : decision;
+    } });
+    assert.equal((await observe(review)).state, "unauthorized");
+  }
+  assert.deepEqual(events, []);
+  const target = host.scanner.simulate;
+  const fixture = handoff();
+  fixture.host.scanner.simulate = target;
+  fixture.entries[0].bytes[0]++;
+  const result = await createAuthorizedBaselineObserver(clock, fixture.host, issuer(store, review))(review);
+  assert.equal(result.state, "source-rejected");
+  assert.deepEqual(events, []);
+  assert.deepEqual(fixture.events, ["head", "acquire", "measure", "release"]);
+});
+
 for (const scenario of ["clean", "denied", "changed during capture", "cleanup failure", "cancelled"]) {
   test(`project-owned immutable baseline through the offline observer: ${scenario}`, async t => {
     const { git, owner } = await baselineFixture(t, { before: lf });
@@ -365,6 +454,116 @@ for (const scenario of ["clean", "denied", "changed during capture", "cleanup fa
       await fs.rmdir(await root());
     }
     if (scenario !== "denied") await assert.rejects(fs.lstat(await root()), { code: "ENOENT" });
+  });
+}
+
+test("two independent observers cannot both enter the destination, even with different execution IDs", async t => {
+  const store = await claimStore(t);
+  const { clock, host, review, events } = handoff();
+  let release!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const head = host.transport.head;
+  host.transport.head = async (...args) => {
+    entered();
+    await paused;
+    return head(...args);
+  };
+  const first = createAuthorizedBaselineObserver(clock, host, issuer(store, review))(review);
+  await ready;
+  try {
+    const other = handoff();
+    for (const operationId of [review.operationId, "other"]) {
+      const next = { ...review, operationId };
+      const result = await createAuthorizedBaselineObserver(clock, other.host, issuer({ ...store }, next))(next);
+      assert.equal(result.state, operationId === review.operationId ? "replayed" : "claim-unavailable");
+    }
+    assert.deepEqual(other.events, []);
+  } finally {
+    release();
+  }
+  assert.equal((await first).state, "target-observed");
+  assert.equal(events.filter(event => event === "scan-double").length, 1);
+});
+
+test("interruption leaves a destination barrier; terminal ownership is single-use and cannot be transferred", async t => {
+  const store = await claimStore(t);
+  const { clock, host, review, events, approval } = handoff();
+  const first = claimBaseline(store, review.operationId, approval.requestDigest)!;
+  const reopened = structuredClone(store);
+  assert.equal(claimBaseline(reopened, review.operationId, sha256("changed")), undefined);
+  assert.equal(claimBaseline(reopened, "new-execution", approval.requestDigest), undefined);
+  const next = { ...review, operationId: "new-execution" };
+  assert.equal((await createAuthorizedBaselineObserver(clock, host, issuer(reopened, next))(next)).state, "claim-unavailable");
+  assert.deepEqual(events, []);
+  first.finish("failed");
+  assert.throws(() => first.finish("complete"));
+  const second = claimBaseline(store, next.operationId, sha256("next"))!;
+  assert.throws(() => first.check());
+  assert.throws(() => first.finish("failed"));
+  second.check();
+  second.finish("complete");
+  assert.equal(claimBaseline(reopened, review.operationId, approval.requestDigest), undefined);
+});
+
+for (const problem of ["foreign store", "changed owner", "deleted history", "truncated", "missing"]) {
+  test(`durable claim rejects ${problem} before touching the observer host`, async t => {
+    const store = { ...await claimStore(t) };
+    const file = join(store.parent, "sonar-baseline-claims", "claims.sqlite");
+    const { clock, host, review, events } = handoff();
+    claimBaseline(store, "previous", sha256("different"))!.finish("complete");
+    if (problem === "foreign store") store.id = sha256("foreign");
+    else if (problem === "missing") await fs.unlink(file);
+    else if (problem === "truncated") await fs.truncate(file, 0);
+    else {
+      const db = new DatabaseSync(file);
+      try {
+        if (problem === "changed owner") db.prepare("UPDATE ledger SET owner = ?").run(sha256("impostor"));
+        else db.exec("DELETE FROM ledger");
+      } finally {
+        db.close();
+      }
+    }
+    assert.equal((await createAuthorizedBaselineObserver(clock, host, issuer(store, review))(review)).state, "claim-unavailable");
+    assert.deepEqual(events, []);
+  });
+}
+
+for (const phase of ["authorization", "source", "scanner", "cleanup", "claim mutation"]) {
+  test(`cancellation or failure during ${phase} cannot publish or restore consumed authority`, async t => {
+    const store = await claimStore(t);
+    const { clock, host, review, events, view } = handoff();
+    const cancel = new AbortController();
+    const authority = issuer(store, review);
+    const visit = host.withBaseline;
+    if (phase === "authorization") authority.verify = async () => { cancel.abort(); return undefined; };
+    if (phase === "source") view.readAll = async () => { cancel.abort(); return []; };
+    if (phase === "scanner") host.scanner.simulate = async () => { cancel.abort(); throw new Error("interrupted"); };
+    if (phase === "cleanup") host.withBaseline = async (...args) => { await visit(...args); throw new Error("unconfirmed"); };
+    if (phase === "claim mutation") {
+      const read = view.readAll;
+      view.readAll = async signal => {
+        const db = new DatabaseSync(join(store.parent, "sonar-baseline-claims", "claims.sqlite"));
+        try { db.exec("DELETE FROM ledger"); } finally { db.close(); }
+        return read(signal);
+      };
+    }
+    const result = await createAuthorizedBaselineObserver(clock, host, authority)(review, cancel.signal);
+    assert.equal(result.state, phase === "cleanup" ? "cleanup-unconfirmed" : phase === "claim mutation" ? "claim-unavailable" : "cancelled");
+    assert.ok(!result.verified && !result.externalConfirmation && !("evidenceDigest" in result));
+    if (phase === "authorization") {
+      assert.deepEqual(events, []);
+      return;
+    }
+    if (phase !== "cleanup") assert.ok(!events.includes("scan-double"));
+    const fresh = handoff();
+    const reopen = (next: BaselineReview) => createAuthorizedBaselineObserver(clock, fresh.host, issuer({ ...store }, next))(next);
+    assert.equal((await reopen(review)).state, phase === "claim mutation" ? "claim-unavailable" : "replayed");
+    if (phase === "scanner" || phase === "cleanup") {
+      assert.equal((await reopen({ ...review, operationId: "another" })).state, "claim-unavailable");
+    }
+    assert.deepEqual(fresh.events, []);
   });
 }
 
