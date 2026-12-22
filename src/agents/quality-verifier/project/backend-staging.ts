@@ -8,8 +8,9 @@ import { bounded, deadline } from "../../../workflow/limits.js";
 import { sha256 } from "../../code-repair/workspace.js";
 import { validateSourceBinding } from "../shared/binding.js";
 import { validateSourceManifest, type SourceEntry, type SourceFile } from "../shared/manifest.js";
+import type { BaselineSourceView, MockHandoffHost } from "../sonar/handoff.js";
 import { VerificationFailure, type VerificationInput } from "../workspace.js";
-import { reconstructStagingInputs, type BackendHost } from "./backend.js";
+import { createBaselineAcquisition, reconstructStagingInputs, type BackendHost, type BaselineSourceHost } from "./backend.js";
 import { backendImageDefinition, prepareBackendImage, type BackendImageReview } from "./backend-image.js";
 import { backendSources } from "./backend-inventory.js";
 import { backendLimits } from "./backend-profile.js";
@@ -24,7 +25,7 @@ function reject(): never {
   throw new VerificationFailure("INVALID_BACKEND_STAGE", "Cannot establish the reviewed backend staging pair.");
 }
 
-async function temporaryParent({ runRoot, objectRoot }: Inputs) {
+async function temporaryParent({ runRoot, objectRoot }: Pick<Inputs, "runRoot" | "objectRoot">) {
   const configured = tmpdir();
   if (!isAbsolute(configured) || /^[/\\]{2}/.test(configured)) reject();
   const temp = await fs.realpath(configured);
@@ -123,7 +124,7 @@ class OwnedTree {
     if (pending.size) reject();
   }
 
-  async measure(pins: SourceEntry[]) {
+  async measure(pins: readonly SourceEntry[]) {
     await this.inventory();
     const files: SourceFile[] = [];
     const rows: SourceEntry[] = [];
@@ -180,6 +181,93 @@ class OwnedTree {
     }
     return clean;
   }
+}
+
+function invalidBaseline() {
+  return new VerificationFailure("INVALID_BASELINE_SOURCE", "Cannot confirm immutable baseline source.");
+}
+
+/** One project-owned grant, one shared-only tree, at most one visit. No scanner or execution authority. */
+export function createBaselineProvider(host: BaselineSourceHost): MockHandoffHost["withBaseline"] {
+  const acquire = createBaselineAcquisition(host);
+  // A concurrent call or an earlier failed cleanup must never receive a disposal acknowledgement.
+  let outstanding = false;
+  return async (identity, visit, signal) => {
+    if (outstanding) throw new VerificationFailure("BACKEND_CLEANUP_UNCONFIRMED", "Cannot confirm backend staging cleanup.");
+    const budget = deadline(backendLimits.preparationMs, signal);
+    outstanding = true;
+    let lease: ReturnType<typeof deadline> | undefined;
+    let owned: OwnedTree | undefined;
+    let confirm: (() => void) | undefined;
+    try {
+      const inputs = await acquire(identity, budget.signal);
+      if (!inputs) return "disposed";
+      const { baseline, guard, expiresAt } = inputs;
+      lease = deadline(Math.max(0, expiresAt - Date.now()), budget.signal);
+      const revoke = new AbortController();
+      const active = AbortSignal.any([lease.signal, revoke.signal]);
+      let reading: AbortSignal | undefined;
+      let drained: Promise<void> | undefined;
+      let failed = false;
+      const tree = new OwnedTree(() => {
+        guard();
+        reading?.throwIfAborted();
+      });
+      owned = tree;
+      await tree.materialize(await temporaryParent(inputs), inputs.sources);
+
+      async function measure() {
+        const { files } = await tree.measure(baseline.files);
+        validateSourceManifest(backendSources, files, baseline);
+        guard();
+        return files;
+      }
+
+      const readAll: BaselineSourceView["readAll"] = signal => {
+        if (reading || failed || active.aborted || signal.aborted) return Promise.reject(invalidBaseline());
+        const read = reading = AbortSignal.any([active, signal]);
+        const result = measure().then(files => {
+          read.throwIfAborted();
+          return Object.freeze(files.map(({ path, bytes }) => Object.freeze({
+            kind: "file", links: 1, path, bytes: new Uint8Array(bytes)
+          } as const)));
+        }).catch(() => {
+          failed = true;
+          throw invalidBaseline();
+        }).finally(() => { reading = undefined; });
+        // A bounded caller may stop awaiting a read. Never race the open handle against disposal.
+        drained = result.then(() => {}, () => {});
+        return result;
+      };
+
+      await measure();
+      try {
+        await bounded(active, () => {
+          confirm = guard;
+          return visit(Object.freeze({ identity: inputs.identity, readAll }), active);
+        });
+      } finally {
+        revoke.abort();
+        await drained;
+      }
+      // Not the consumer's second read: this independent check can still veto a buffered result.
+      await measure();
+      if (failed) throw invalidBaseline();
+    } catch {
+      // No visit is a clean refusal. After a visit the handoff must not publish on owner failure.
+      // The observer checks its own cancellation signal again after confirmed disposal.
+      if (confirm && !signal.aborted) throw invalidBaseline();
+    } finally {
+      lease?.close();
+      budget.close();
+      if (owned && !await owned.dispose()) {
+        throw new VerificationFailure("BACKEND_CLEANUP_UNCONFIRMED", "Cannot confirm backend staging cleanup.");
+      }
+      outstanding = false;
+    }
+    if (!signal.aborted) confirm?.();
+    return "disposed";
+  };
 }
 
 const byPath = (a: { path: string }, b: { path: string }) => compareDigests(a.path, b.path);

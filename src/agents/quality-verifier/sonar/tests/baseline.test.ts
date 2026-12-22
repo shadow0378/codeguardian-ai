@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { sha256 } from "../../../code-repair/workspace.js";
 import { backendSources, repairTarget } from "../../project/backend-inventory.js";
 import { prepareBackend } from "../../project/backend-profile.js";
-import { original, reviewFor, sources } from "../../project/tests/backend-fixture.js";
+import { createBaselineProvider } from "../../project/backend-staging.js";
+import { baselineFixture, original, reviewFor, sources } from "../../project/tests/backend-fixture.js";
 import { createSourceManifest } from "../../shared/manifest.js";
 import type { BaselineSourceView, MockHandoffHost } from "../handoff.js";
 import { createBaselineObserver, prepareBaseline, type BaselineReview, type MockBaselineHost,
@@ -12,7 +15,7 @@ import { verificationDestination } from "../scanner.js";
 import { Clock, pins } from "./simulation.js";
 
 // Independent fixture: no candidate, PatchStore, repair grant, project execution or credential.
-function setup(buildMarker = true, backendText?: string) {
+function setup(buildMarker = true, backendText?: string, baseCommit = "a".repeat(40)) {
   const start = Date.parse("2026-01-01T00:00:00.000Z");
   const clock = new Clock(start);
   const filePath = "src/agents/task-planner/policy.ts";
@@ -20,10 +23,10 @@ function setup(buildMarker = true, backendText?: string) {
   const files = backendText === undefined ?
     [{ path: filePath, bytes: Buffer.from(text) }, { path: "src/types.ts", bytes: Buffer.from("export {};\n") }] : sources(backendText);
   const manifest = backendText === undefined ? createSourceManifest(files.map(f => f.path), files) :
-    prepareBackend(reviewFor("a".repeat(40), backendText)).expected;
+    prepareBackend(reviewFor(baseCommit, backendText)).expected;
   const destination = verificationDestination(pins, manifest.inventoryDigest);
   const review: BaselineReview = { operationId: "baseline-1", repository: "shadow0378/codeguardian-ai",
-    baseCommit: "a".repeat(40), manifest, destination, buildMarker, notBefore: start, expiresAt: start + 60_000,
+    baseCommit, manifest, destination, buildMarker, notBefore: start, expiresAt: start + 60_000,
     target: { filePath, rule: "typescript:S7773", line: 2, occurrenceDigest: sha256("fixture occurrence") } };
   const request = prepareBaseline(review, pins)!;
   const approval = { kind: "mock-baseline-approval/v1", scope: request.scope, requestDigest: request.requestDigest } as const;
@@ -286,10 +289,10 @@ test("interruption during launch always disposes the stage without leaking provi
   }
 });
 
-// D3B.2 has no unpaired owner yet. Use its real reviewed profile, inventory and synthetic raw Git inputs.
+// The consumer tests use a controllable owner double; the integration cases below replace only that owner.
 const lf = original.replaceAll("\r\n", "\n");
-function handoff(text = lf) {
-  const fixture = setup(true, text);
+function handoff(text = lf, baseCommit?: string) {
+  const fixture = setup(true, text, baseCommit);
   const { review, approval, clock, entries, events, metadata } = fixture;
   const lease = new AbortController();
   const view: BaselineSourceView = {
@@ -324,6 +327,45 @@ function handoff(text = lf) {
   const observe = createBaselineObserver(clock, host);
   const run = (signal?: AbortSignal) => observe(review, approval, signal);
   return { ...fixture, view, lease, host, observe, run };
+}
+
+for (const scenario of ["clean", "denied", "changed during capture", "cleanup failure", "cancelled"]) {
+  test(`project-owned immutable baseline through the offline observer: ${scenario}`, async t => {
+    const { git, owner } = await baselineFixture(t, { before: lf });
+    const { host, run, approval, events } = handoff(lf, git.commit.id);
+    host.withBaseline = createBaselineProvider(owner(scenario === "denied" ? sha256("different request") : approval.requestDigest));
+    const create = t.mock.method(fs, "mkdtemp");
+    const root = async () => String(await create.mock.calls[0].result);
+    const stop = new AbortController();
+    const capture = host.transport.capture;
+    host.transport.capture = async (...args) => {
+      const result = await capture(...args);
+      if (scenario === "changed during capture") await fs.unlink(join(await root(), repairTarget));
+      if (scenario === "cleanup failure") await fs.writeFile(join(await root(), "unowned"), "keep");
+      if (scenario === "cancelled") stop.abort();
+      return result;
+    };
+    const result = await run(stop.signal);
+    assert.equal(result.verified || result.externalConfirmation || result.repairVerified || result.candidateAnalyzed, false);
+    assert.deepEqual(events, scenario === "denied" ? ["head"] : ["head", "scan-double", "poll", "capture"]);
+    if (scenario === "clean") {
+      assert.equal(result.state, "target-observed");
+      assert.equal(result.requestDigest, approval.requestDigest);
+      assert.ok(result.evidenceDigest);
+    } else {
+      assert.equal(result.state, scenario === "denied" ? "source-rejected" :
+        scenario === "cancelled" ? "cancelled" : "cleanup-unconfirmed");
+      assert.ok(!("evidenceDigest" in result || "issueKey" in result));
+    }
+    assert.equal(create.mock.callCount(), scenario === "denied" ? 0 : 1);
+    if (scenario === "cleanup failure") {
+      const extra = join(await root(), "unowned");
+      assert.equal(await fs.readFile(extra, "utf8"), "keep");
+      await fs.unlink(extra);
+      await fs.rmdir(await root());
+    }
+    if (scenario !== "denied") await assert.rejects(fs.lstat(await root()), { code: "ENOENT" });
+  });
 }
 
 test("handoff preserves reviewed Git bytes, revokes the reader and releases only after capture and reread", async () => {

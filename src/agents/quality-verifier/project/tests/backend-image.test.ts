@@ -49,8 +49,9 @@ test("reviewed scope matches the TypeScript project and all backend test entries
   const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
     .map(name => `src/${name.replaceAll("\\", "/")}`);
   validateBackendInventory(revision, compiler, tests);
-  assert.equal(compiler.length, 172);
-  assert.equal(tests.length, 50);
+  assert.equal(compiler.length, 173);
+  assert.equal(tests.length, 51);
+  assert.ok(tests.includes(providerTest) && compiler.includes(providerTest) && !backendSources.includes(providerTest));
   assert.ok(compiler.includes(handoff) && backendInventory(revision).definitions.includes(handoff));
   assert.ok(!tests.includes(handoff) && !backendSources.includes(handoff));
   assert.ok(tests.includes(evidencePaths[2]));
@@ -72,14 +73,17 @@ const evidencePaths = ["src/agents/quality-verifier/project/backend-evidence.ts"
   "src/agents/quality-verifier/project/backend-execution.ts", "src/agents/quality-verifier/project/tests/backend-evidence.test.ts"];
 
 const handoff = "src/agents/quality-verifier/sonar/handoff.ts";
-const sinceBaseline = [...evidencePaths, handoff];
+const providerTest = "src/agents/quality-verifier/project/tests/backend-baseline.test.ts";
+const sinceHandoff: string[] = [providerTest];
+const sinceBaseline = [...evidencePaths, handoff, ...sinceHandoff].sort();
 
-for (const [pr, commit, compilerCount, testCount, additions] of [
-  [32, "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7", 164, 47, [...stagingPaths, ...baselinePaths, ...sinceBaseline].sort()],
-  [33, "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01", 166, 48, [...baselinePaths, ...sinceBaseline].sort()],
-  [34, "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739", 168, 49, sinceBaseline]
+for (const [label, commit, compilerCount, testCount, additions] of [
+  ["PR #32", "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7", 164, 47, [...stagingPaths, ...baselinePaths, ...sinceBaseline].sort()],
+  ["PR #33", "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01", 166, 48, [...baselinePaths, ...sinceBaseline].sort()],
+  ["PR #34", "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739", 168, 49, sinceBaseline],
+  ["Reconciled handoff", "fb43a15bfd0a09ec9dff9675dc97eb02fd86aa0d", 172, 50, sinceHandoff]
 ] as const) {
-  test(`PR #${pr} retains its exact reviewed profile without accepting a downgrade`, () => {
+  test(`${label} retains its exact reviewed profile without accepting a downgrade`, () => {
     const { compiler, tests } = backendInventory(commit);
     assert.equal(compiler.length, compilerCount);
     assert.equal(tests.length, testCount);
