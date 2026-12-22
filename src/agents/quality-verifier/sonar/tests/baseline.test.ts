@@ -10,7 +10,8 @@ import { prepareBackend } from "../../project/backend-profile.js";
 import { createBaselineProvider } from "../../project/backend-staging.js";
 import { baselineFixture, original, reviewFor, sources } from "../../project/tests/backend-fixture.js";
 import { createSourceManifest } from "../../shared/manifest.js";
-import type { BaselineSourceView, MockHandoffHost } from "../handoff.js";
+import type { BaselineSourceView } from "../handoff.js";
+import type { SupervisedHandoffHost } from "../baseline.js";
 import type { BaselineAuthority, BaselinePermission } from "../authorization.js";
 import { claimBaseline, provisionBaselineClaims, type BaselineClaimStore } from "../claims.js";
 import { createAuthorizedBaselineObserver, createBaselineObserver, prepareBaseline, type BaselineReview, type MockBaselineHost,
@@ -19,7 +20,8 @@ import { verificationDestination } from "../scanner.js";
 import { Clock, pins } from "./simulation.js";
 
 // Independent fixture: no candidate, PatchStore, repair grant, project execution or credential.
-function setup(buildMarker = true, backendText?: string, baseCommit = "a".repeat(40)) {
+interface Scenario { operationId?: string; taskId?: string; windowMs?: number }
+function setup(buildMarker = true, backendText?: string, baseCommit = "a".repeat(40), scenario: Scenario = {}) {
   const start = Date.parse("2026-01-01T00:00:00.000Z");
   const clock = new Clock(start);
   const filePath = "src/agents/task-planner/policy.ts";
@@ -29,13 +31,13 @@ function setup(buildMarker = true, backendText?: string, baseCommit = "a".repeat
   const manifest = backendText === undefined ? createSourceManifest(files.map(f => f.path), files) :
     prepareBackend(reviewFor(baseCommit, backendText)).expected;
   const destination = verificationDestination(pins, manifest.inventoryDigest);
-  const review: BaselineReview = { operationId: "baseline-1", repository: "shadow0378/codeguardian-ai",
-    baseCommit, manifest, destination, buildMarker, notBefore: start, expiresAt: start + 60_000,
+  const review: BaselineReview = { operationId: scenario.operationId ?? "baseline-1", repository: "shadow0378/codeguardian-ai",
+    baseCommit, manifest, destination, buildMarker, notBefore: start, expiresAt: start + (scenario.windowMs ?? 60_000),
     target: { filePath, rule: "typescript:S7773", line: 2, occurrenceDigest: sha256("fixture occurrence") } };
   const request = prepareBaseline(review, pins)!;
   const approval = { kind: "mock-baseline-approval/v1", scope: request.scope, requestDigest: request.requestDigest } as const;
   const { operationDigest, buildString } = request;
-  const taskId = "baseline-task";
+  const taskId = scenario.taskId ?? "baseline-task";
   const analysisId = "baseline-analysis";
   const completedAt = new Date(start + 1000).toISOString();
   const events: string[] = [];
@@ -295,8 +297,8 @@ test("interruption during launch always disposes the stage without leaking provi
 
 // The consumer tests use a controllable owner double; the integration cases below replace only that owner.
 const lf = original.replaceAll("\r\n", "\n");
-function handoff(text = lf, baseCommit?: string) {
-  const fixture = setup(true, text, baseCommit);
+function handoff(text = lf, baseCommit?: string, scenario?: Scenario) {
+  const fixture = setup(true, text, baseCommit, scenario);
   const { review, approval, clock, entries, events, metadata } = fixture;
   const lease = new AbortController();
   const view: BaselineSourceView = {
@@ -304,8 +306,18 @@ function handoff(text = lf, baseCommit?: string) {
       repository: review.repository, baseCommit: review.baseCommit, manifestDigest: review.manifest.digest },
     async readAll() { events.push("measure"); return entries; }
   };
-  const host: MockHandoffHost = {
+  const host: SupervisedHandoffHost = {
     mode: "simulated-baseline-handoff/v1", pins, transport: fixture.host.transport,
+    supervisor: {
+      mode: "simulated-scanner-supervisor/v1",
+      async prepare({ executionDigest }) { return { executionDigest, scannerDigest: pins.scannerDigest }; },
+      async stopAndReap({ executionDigest }) {
+        return { executionDigest, reaped: true, taskId: metadata.taskId, observation: {
+          startedAtMs: 0, endedAtMs: 0, termination: "exit", exitCode: 0, signal: null, timedOut: false, cancelled: false
+        } };
+      },
+      async cleanup({ executionDigest }) { return { executionDigest, disposed: true }; }
+    },
     async withBaseline(identity, visit) {
       events.push("acquire");
       try {
@@ -566,6 +578,183 @@ for (const phase of ["authorization", "source", "scanner", "cleanup", "claim mut
     assert.deepEqual(fresh.events, []);
   });
 }
+
+function supervised(store: BaselineClaimStore, scenario?: Scenario) {
+  const fixture = handoff(lf, undefined, scenario);
+  const { host, clock, review } = fixture;
+  const observe = createAuthorizedBaselineObserver(clock, host, issuer(store, review));
+  return { ...fixture, supervisor: host.supervisor, execute: (cancel?: AbortSignal) => observe(review, cancel) };
+}
+
+test("supervision binds the execution, revokes scanner access and confirms reaping and cleanup before evidence", async t => {
+  const store = await claimStore(t);
+  const { supervisor, events, execute, host, review, metadata } = supervised(store);
+  const { prepare, stopAndReap, cleanup } = supervisor;
+  let execution = "";
+  let retained!: Parameters<typeof host.scanner.simulate>[2];
+  let bytes!: Uint8Array;
+  supervisor.prepare = async (input, signal) => {
+    events.push("prepare");
+    assert.ok(Object.isFrozen(input));
+    assert.equal(input.baseCommit, review.baseCommit);
+    assert.equal(input.manifestDigest, review.manifest.digest);
+    assert.equal(input.operationDigest, metadata.operationDigest);
+    assert.equal(input.inputDigest, metadata.inputDigest);
+    assert.equal(input.budgetMs, 60_000);
+    assert.doesNotMatch(JSON.stringify(input), /token|credentials|readAll|cwd|bytes|environment/i);
+    execution = input.executionDigest;
+    return prepare(input, signal);
+  };
+  const simulate = host.scanner.simulate;
+  host.scanner.simulate = async (...args) => {
+    retained = args[2];
+    bytes = retained()[0].bytes;
+    assert.equal(args[0].inheritEnvironment || args[0].shell || args[0].downloads, false);
+    return simulate(...args);
+  };
+  supervisor.stopAndReap = async (...args) => {
+    events.push("reap");
+    assert.throws(() => retained());
+    return stopAndReap(...args);
+  };
+  supervisor.cleanup = async (...args) => { events.push("cleanup"); return cleanup(...args); };
+  const result = await execute();
+  assert.equal(result.state, "target-observed");
+  assert.equal(result.executionDigest, execution);
+  assert.notEqual(execution, result.requestDigest);
+  assert.ok(bytes.every(byte => byte === 0));
+  assert.equal(result.verified || result.externalConfirmation || result.repairVerified || result.candidateAnalyzed, false);
+  assert.doesNotMatch(JSON.stringify(result), /baseline-task|isolated-key|baseline-analysis|source|stdout|stderr/i);
+  assert.deepEqual(events, ["head", "acquire", "measure", "prepare", "scan-double", "reap", "cleanup", "poll", "capture", "measure", "release"]);
+  assert.equal((await execute()).state, "replayed");
+});
+
+test("missing supervision or pre-cancelled authority cannot open a source or consume a claim", async t => {
+  const store = await claimStore(t);
+  const { host, execute, events } = supervised(store);
+  assert.equal((await execute(AbortSignal.abort())).state, "cancelled");
+  Object.assign(host, { supervisor: undefined });
+  assert.equal((await execute()).state, "disabled");
+  assert.deepEqual(events, []);
+  assert.equal((await supervised(store).execute()).state, "target-observed");
+});
+
+for (const phase of ["prepare", "run", "expiry", "cancel", "reap", "cleanup"]) {
+  test(`supervisor bounds a stalled ${phase} and never publishes late evidence`, async t => {
+    const store = await claimStore(t);
+    const { supervisor, host, clock, review, events, execute } = supervised(store, { windowMs: phase === "expiry" ? 500 : 180_000 });
+    const cancel = new AbortController();
+    const signals: AbortSignal[] = [];
+    function hang(signal: AbortSignal, ms: number): Promise<never> {
+      signals.push(signal);
+      if (phase === "cancel") cancel.abort("private cancellation");
+      else clock.advance(clock.now() + ms);
+      return new Promise(() => {});
+    }
+    if (phase === "prepare") {
+      supervisor.prepare = (_, signal) => hang(signal, 120_000);
+      supervisor.stopAndReap = async ({ executionDigest }) => ({ executionDigest, reaped: true, observation: null, taskId: null });
+    }
+    if (phase === "reap") supervisor.stopAndReap = (_, signal) => hang(signal, 2_000);
+    if (phase === "cleanup") supervisor.cleanup = (_, signal) => hang(signal, 2_000);
+    if (["run", "expiry", "cancel"].includes(phase)) {
+      host.scanner.simulate = (_spec, _context, _read, signal) => hang(signal, phase === "expiry" ? 500 : 120_000);
+    }
+    const reap = t.mock.method(supervisor, "stopAndReap");
+    const cleanup = t.mock.method(supervisor, "cleanup");
+    const result = await execute(cancel.signal);
+    const expected = { prepare: "scanner-timeout", run: "scanner-timeout", expiry: "expired", cancel: "cancelled",
+      reap: "termination-unconfirmed", cleanup: "cleanup-unconfirmed" };
+    assert.equal(result.state, expected[phase as keyof typeof expected]);
+    assert.equal(signals.length, 1);
+    assert.ok(signals[0].aborted);
+    assert.equal(reap.mock.callCount(), 1);
+    assert.equal(cleanup.mock.callCount(), phase === "reap" ? 0 : 1);
+    assert.ok(!events.includes("poll") && !events.includes("capture"));
+    assert.equal(events.at(-1), "release");
+    assert.doesNotMatch(JSON.stringify(result), /private|evidenceDigest|taskId/);
+    assert.equal((await supervised(store, { operationId: review.operationId }).execute()).state, "replayed");
+  });
+}
+
+for (const [problem, expected] of [
+  ["wrong scanner", "preparation-rejected"], ["old preparation", "preparation-rejected"],
+  ["unexpected start", "termination-unconfirmed"], ["scanner substitution", "submission-uncertain"],
+  ["impossible timing", "submission-uncertain"], ["contradictory exit", "termination-unconfirmed"],
+  ["exception", "submission-uncertain"], ["exit", "submission-uncertain"], ["wrong task", "submission-uncertain"],
+  ["lost", "termination-unconfirmed"], ["not reaped", "termination-unconfirmed"], ["foreign stop", "termination-unconfirmed"],
+  ["not disposed", "cleanup-unconfirmed"], ["foreign cleanup", "cleanup-unconfirmed"], ["cleanup throws", "cleanup-unconfirmed"]
+] as const) {
+  test(`supervised ${problem} cannot reach polling or disclose private details`, async t => {
+    const store = await claimStore(t);
+    const { supervisor, host, events, execute } = supervised(store);
+    const { prepare, stopAndReap, cleanup } = supervisor;
+    const marker = "private-fixture-diagnostics";
+    supervisor.prepare = async (...args) => {
+      const ready = await prepare(...args);
+      if (problem === "wrong scanner") ready.scannerDigest = sha256("other");
+      if (problem === "old preparation" || problem === "unexpected start") ready.executionDigest = sha256("stale");
+      if (problem === "scanner substitution") Object.assign(host.scanner, { scannerDigest: sha256("substitution") });
+      return ready;
+    };
+    if (problem === "exception") host.scanner.simulate = async () => { throw new Error(marker); };
+    supervisor.stopAndReap = async (...args) => {
+      const receipt = await stopAndReap(...args);
+      if (expected === "preparation-rejected") return { ...receipt, observation: null, taskId: null };
+      if (problem === "impossible timing") receipt.observation!.endedAtMs = 1;
+      if (problem === "contradictory exit") receipt.observation!.signal = "SIGTERM";
+      if (problem === "exit") receipt.observation!.exitCode = 1;
+      if (problem === "wrong task") receipt.taskId = marker;
+      if (problem === "lost") receipt.observation!.termination = "lost";
+      if (problem === "not reaped") receipt.reaped = false;
+      if (problem === "foreign stop") receipt.executionDigest = sha256("other");
+      return receipt;
+    };
+    supervisor.cleanup = async (...args) => {
+      const receipt = await cleanup(...args);
+      if (problem === "not disposed") receipt.disposed = false;
+      if (problem === "foreign cleanup") receipt.executionDigest = sha256("foreign");
+      if (problem === "cleanup throws") throw new Error(marker);
+      return receipt;
+    };
+    const result = await execute();
+    assert.equal(result.state, expected);
+    assert.equal(events.includes("poll") || events.includes("capture"), false);
+    assert.equal(events.at(-1), "release");
+    assert.ok(!JSON.stringify(result).includes(marker));
+    if (expected === "preparation-rejected" || problem === "unexpected start" || problem === "scanner substitution") {
+      assert.ok(!events.includes("scan-double"));
+    }
+    if (expected !== "preparation-rejected") {
+      const next = supervised(store, { operationId: "another" });
+      assert.equal((await next.execute()).state, "claim-unavailable");
+      assert.deepEqual(next.events, []);
+    }
+  });
+}
+
+for (const replay of ["task", "analysis"]) {
+  test(`a fresh observer and execution cannot reuse a previous ${replay} identity`, async t => {
+    const store = await claimStore(t);
+    assert.equal((await supervised(store).execute()).state, "target-observed");
+    const next = supervised({ ...store }, { operationId: "next", taskId: replay === "analysis" ? "new-task" : "baseline-task" });
+    assert.equal((await next.execute()).state, "replayed");
+    assert.equal(next.events.includes("poll"), replay === "analysis");
+    assert.ok(!next.events.includes("capture"));
+  });
+}
+
+test("supervised capture still requires the authorized revision, manifest, request binding and exact analysis", async t => {
+  for (const change of [{ revision: "b".repeat(40) }, { treeDigest: sha256("unrelated") }, { bindingDigest: sha256("pair") },
+    { analysisId: "other-analysis" }, { startedAt: "2025-12-31T23:00:00.000Z" }, { complete: false }, { verified: true }]) {
+    const { analysis, events, execute } = supervised(await claimStore(t));
+    Object.assign(analysis, change);
+    const result = await execute();
+    assert.ok(events.includes("capture"));
+    assert.ok(["inconsistent-scope", "attribution-unavailable", "incomplete-evidence"].includes(result.state));
+    assert.ok(!("evidenceDigest" in result) && !result.verified && !result.externalConfirmation);
+  }
+});
 
 test("handoff preserves reviewed Git bytes, revokes the reader and releases only after capture and reread", async () => {
   for (const text of [lf, original]) {

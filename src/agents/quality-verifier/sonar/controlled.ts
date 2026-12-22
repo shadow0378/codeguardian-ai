@@ -1,7 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { bounded, deadline } from "../../../workflow/limits.js";
+import { sha256 } from "../../code-repair/workspace.js";
+import type { ProcessObservation } from "../project/backend-evidence.js";
+import type { BaselineRequest } from "./baseline.js";
 import { createSourceManifest, type SourceFile } from "../shared/manifest.js";
 import type { MockAcquisitionInput, MockApproval } from "./acquisition.js";
-import { fields, identifier } from "./binding.js";
+import { canonicalDigest, fields, identifier } from "./binding.js";
 import type { MockAcquisitionResult, MockClock, MockCommand } from "./lifecycle.js";
 import { createMockScannerAcquirer, type MockScannerReply } from "./main-context.js";
 import { profile, type ScannerPair, type ScannerPins } from "./scanner.js";
@@ -12,6 +16,7 @@ type Submission = Extract<MockCommand, { action: "submit" }>;
 
 /** A fixed, private runner layout. These are not paths in the host checkout. */
 const executable = "/opt/verification/bin/sonar-scanner";
+const scannerLimitMs = 120_000;
 export function invocation(phase: Descriptor["phase"], buildString?: string) {
   if (phase !== "baseline" && phase !== "candidate") throw new TypeError("Invalid scanner phase");
   const root = `/isolated/${phase}`;
@@ -81,6 +86,123 @@ export function submittedTask(result: ScannerExit, operationDigest: string,
       identifier(receipt.taskId)) return receipt.taskId;
 }
 
+/** A private supervisor sees correlation data only. No source reader, environment, paths or execution hook. */
+interface Execution {
+  readonly kind: "offline-scanner-execution/v1";
+  readonly challenge: string;
+  readonly requestDigest: string;
+  readonly invocationDigest: string;
+  readonly executionDigest: string;
+  readonly operationDigest: string;
+  readonly inputDigest: string;
+  readonly scannerDigest: string;
+  readonly manifestDigest: string;
+  readonly baseCommit: string;
+  readonly budgetMs: number;
+}
+
+export interface MockScannerSupervisor {
+  readonly mode: "simulated-scanner-supervisor/v1";
+  prepare(input: Execution, signal: AbortSignal): Promise<{ executionDigest: string; scannerDigest: string }>;
+  // Must also stop partially initialized work. Null observation is valid only if nothing started.
+  stopAndReap(input: Execution, signal: AbortSignal): Promise<{
+    executionDigest: string; reaped: boolean; observation: ProcessObservation | null; taskId: string | null;
+  }>;
+  cleanup(input: Execution, signal: AbortSignal): Promise<{ executionDigest: string; disposed: boolean }>;
+}
+
+export type SupervisionFailure = "preparation-rejected" | "submission-uncertain" | "scanner-timeout" |
+  "termination-unconfirmed" | "cleanup-unconfirmed";
+
+type Reaping = Awaited<ReturnType<MockScannerSupervisor["stopAndReap"]>>;
+
+function confirmedStop(receipt: Reaping, started: boolean) {
+  const observed = receipt.observation;
+  if (!started) return observed === null && receipt.taskId === null;
+  return observed !== null && fields(observed, "startedAtMs", "endedAtMs", "termination", "exitCode", "signal", "timedOut", "cancelled") &&
+    Number.isSafeInteger(observed.startedAtMs) && Number.isSafeInteger(observed.endedAtMs) &&
+    observed.startedAtMs >= 0 && observed.startedAtMs <= observed.endedAtMs &&
+    typeof observed.cancelled === "boolean" && typeof observed.timedOut === "boolean" &&
+    ((observed.termination === "exit" && Number.isSafeInteger(observed.exitCode) && observed.signal === null) ||
+      (observed.termination === "signal" && observed.exitCode === null && identifier(observed.signal)));
+}
+
+// Independent of the cancelled execution lease. Never release a supervisor's resources on an unconfirmed stop.
+async function finishScanner(supervisor: MockScannerSupervisor, input: Execution, clock: MockClock, started: boolean):
+  Promise<Reaping | "termination-unconfirmed" | "cleanup-unconfirmed"> {
+  const grace = deadline(2_000);
+  let failure: "termination-unconfirmed" | "cleanup-unconfirmed" = "termination-unconfirmed";
+  try {
+    const end = clock.now() + 2_000;
+    const signal = AbortSignal.any([grace.signal, clock.until(end)]);
+    const receipt = await bounded(signal, () => supervisor.stopAndReap(input, signal));
+    if (clock.now() >= end || !fields(receipt, "executionDigest", "reaped", "observation", "taskId") ||
+        receipt.executionDigest !== input.executionDigest || receipt.reaped !== true ||
+        !confirmedStop(receipt, started)) {
+      return failure;
+    }
+    const snapshot = structuredClone(receipt);
+    failure = "cleanup-unconfirmed";
+    const cleanup = await bounded(signal, () => supervisor.cleanup(input, signal));
+    if (clock.now() >= end || !fields(cleanup, "executionDigest", "disposed") ||
+        cleanup.executionDigest !== input.executionDigest || cleanup.disposed !== true) return failure;
+    return snapshot;
+  } catch {
+    return failure;
+  } finally {
+    grace.close();
+  }
+}
+
+/** Called only inside the authorized handoff. The scanner double cannot attest its own exit or disposal. */
+export async function superviseBaseline(supervisor: MockScannerSupervisor, clock: MockClock, request: BaselineRequest,
+  spec: ScannerInvocation, signal: AbortSignal, simulate: (active: AbortSignal) => Promise<ScannerExit>):
+  Promise<SupervisionFailure | { taskId: string; executionDigest: string }> {
+  const origin = clock.now();
+  const budgetMs = Math.min(scannerLimitMs, request.expiresAt - origin);
+  if (signal.aborted || !Number.isSafeInteger(origin) || origin < request.notBefore || budgetMs <= 0) return "scanner-timeout";
+  const binding = { kind: "offline-scanner-execution/v1", challenge: randomUUID(), requestDigest: request.requestDigest,
+    invocationDigest: sha256(JSON.stringify(spec)), operationDigest: request.operationDigest, inputDigest: request.digest,
+    scannerDigest: request.destination.scannerDigest, manifestDigest: request.manifestDigest, baseCommit: request.baseCommit, budgetMs } as const;
+  const input = Object.freeze({ ...binding, executionDigest: canonicalDigest(binding) });
+  const end = origin + budgetMs;
+  const revoke = new AbortController();
+  const timer = clock.until(end);
+  const budget = deadline(budgetMs, signal);
+  const active = AbortSignal.any([budget.signal, timer, revoke.signal]);
+  let launchOffset: number | undefined;
+  let taskId: string | undefined;
+  let timedOut = false;
+  try {
+    const prepared = await bounded(active, () => supervisor.prepare(input, active));
+    const now = clock.now();
+    if (fields(prepared, "executionDigest", "scannerDigest") && prepared.executionDigest === input.executionDigest &&
+        prepared.scannerDigest === input.scannerDigest && Number.isSafeInteger(now) && now >= origin && now < end) {
+      const exit = await bounded(active, () => {
+        launchOffset = now - origin;
+        return simulate(active);
+      });
+      taskId = submittedTask(exit, input.operationDigest, request);
+    }
+  } catch {
+    // Even a rejected start may have submitted. Never return raw errors or retry.
+  } finally {
+    timedOut = timer.aborted || (budget.signal.aborted && !signal.aborted);
+    revoke.abort();
+    budget.close();
+  }
+  const receipt = await finishScanner(supervisor, input, clock, launchOffset !== undefined);
+  if (typeof receipt === "string") return receipt;
+  const elapsed = clock.now() - origin;
+  if (timedOut || elapsed >= budgetMs || receipt.observation?.timedOut === true) return "scanner-timeout";
+  if (launchOffset === undefined) return "preparation-rejected";
+  const observed = receipt.observation;
+  if (signal.aborted || !taskId || receipt.taskId !== taskId || !observed || observed.cancelled ||
+      observed.termination !== "exit" || observed.exitCode !== 0 || observed.startedAtMs < launchOffset ||
+      observed.endedAtMs > elapsed) return "submission-uncertain";
+  return { taskId, executionDigest: input.executionDigest };
+}
+
 async function launch(host: OfflineScannerHost, source: MockAcquisitionInput, command: Submission,
                       input: Descriptor, signal: AbortSignal): Promise<MockScannerReply> {
   const { operationDigest, phase } = command;
@@ -136,7 +258,7 @@ export function createControlledScanner(clock: MockClock, host?: OfflineScannerH
       const { destination } = input;
       const { transport } = host;
       if (command.action === "submit") {
-        const budget = deadline(120_000, signal);
+        const budget = deadline(scannerLimitMs, signal);
         try {
           const previous = await bounded(budget.signal, () => checkHead(transport, command, destination, budget.signal))
             .catch(() => undefined);
