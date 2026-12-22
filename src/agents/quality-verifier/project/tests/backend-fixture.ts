@@ -44,7 +44,7 @@ export function reviewFor(baseCommit: string, text = original, tsconfig = compil
     harnessDigest: sha256("fixture definitions only"), timeoutMs: 10_000 };
 }
 
-type Entry = SourceFile & { mode?: string };
+type Entry = SourceFile & { mode?: string; missingBlobId?: string };
 interface Options {
   algorithm?: "sha1" | "sha256";
   tsconfig?: string;
@@ -91,10 +91,11 @@ async function objects(t: TestContext, entries: Entry[], algorithm: Options["alg
       rows.push({ key: mode === "40000" ? `${name}/` : name,
         bytes: Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")]) });
     }
-    for (const { path, bytes, mode } of entries) {
+    for (const { path, bytes, mode, missingBlobId } of entries) {
       if (!path.startsWith(prefix)) continue;
       const name = path.slice(prefix.length);
       if (name.includes("/")) directories.add(name.split("/")[0]);
+      else if (missingBlobId) add(mode ?? "100644", name, missingBlobId);
       else {
         const blob = await store("blob", bytes);
         blobs.set(path, blob.file);
