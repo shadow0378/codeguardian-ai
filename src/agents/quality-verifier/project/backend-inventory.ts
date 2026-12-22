@@ -96,7 +96,8 @@ const staged = layout(stagingSupport, stagingTests);
 const baselineSupport = [...stagingSupport, "src/agents/quality-verifier/sonar/baseline.ts"];
 const baselineTests = [...stagingTests, "src/agents/quality-verifier/sonar/tests/baseline.test.ts"];
 const baseline = layout(baselineSupport, baselineTests);
-const current = layout([...baselineSupport, ...modules("src/agents/quality-verifier/project", "backend-evidence", "backend-execution")],
+const current = layout([...baselineSupport, ...modules("src/agents/quality-verifier/project", "backend-evidence", "backend-execution"),
+  "src/agents/quality-verifier/sonar/handoff.ts"],
   [...baselineTests, "src/agents/quality-verifier/project/tests/backend-evidence.test.ts"]);
 export const { tests: backendTests, definitions } = current;
 
