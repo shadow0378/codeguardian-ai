@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { authorizeRevision, type RevisionGrant } from "../../../workflow/authorization.js";
 import { bounded, deadline } from "../../../workflow/limits.js";
@@ -6,11 +7,13 @@ import { sha256 } from "../../code-repair/workspace.js";
 import { applyPatch, checkIdentity, checkScope, verifyEdit } from "../candidate.js";
 import { validFormatting } from "../checks.js";
 import { bindSourcePair, type SourceAttempt } from "../shared/binding.js";
-import { createSourceManifest, validateSourceManifest, type SourceFile } from "../shared/manifest.js";
+import { createSourceManifest, validateSourceManifest, type SourceEntry, type SourceFile, type SourceManifest } from "../shared/manifest.js";
+import type { BaselineSourceView } from "../sonar/handoff.js";
 import { readBase, VerificationFailure, type VerificationInput } from "../workspace.js";
-import { backendInventory, backendSources, repairTarget } from "./backend-inventory.js";
+import { backendInventory, backendSources, dependencies, repairTarget } from "./backend-inventory.js";
 import { backendImageDefinition, prepareBackendImage, type BackendImageReview } from "./backend-image.js";
-import { backendLimits, prepareBackend, type BackendPlan, type BackendReview } from "./backend-profile.js";
+import { backendLimits, backendRepository, prepareBackend, reviewedBaseline, type BackendPlan, type BackendReview } from "./backend-profile.js";
+import { isDigest } from "./policy.js";
 import type { DockerProjectHost } from "./docker.js";
 
 export type BackendHost = Omit<DockerProjectHost, "image"> & { readonly review: BackendReview };
@@ -60,11 +63,13 @@ function checkCompiler(bytes: Buffer) {
   })) reject();
 }
 
-// Private to the fresh verify grant. Keep pinned definitions separate from shared source.
-async function readTree(root: string, plan: BackendPlan, signal: AbortSignal, guard: () => void) {
-  const pending = new Map([...plan.expected.files, ...plan.inputs].map(entry => [entry.path, entry]));
+// Both grants require the complete reviewed Git layout. Only open blobs pinned for this purpose:
+// baseline observation checks the names and modes of support inputs but never reads those blobs.
+async function readTree(root: string, baseCommit: string, pins: readonly SourceEntry[], signal: AbortSignal, guard: () => void) {
+  const { definitions } = backendInventory(baseCommit);
+  const pending = new Set([...backendSources, ...definitions, ...dependencies]);
   const directories = new Set<string>();
-  for (const path of pending.keys()) {
+  for (const path of pending) {
     const parts = path.split("/");
     if (parts.length > backendLimits.depth) reject();
     for (let i = 1; i < parts.length; i++) directories.add(parts.slice(0, i).join("/"));
@@ -75,7 +80,7 @@ async function readTree(root: string, plan: BackendPlan, signal: AbortSignal, gu
   async function visit(id: string, prefix: string) {
     guard();
     const tree = await readRevisionObject(root, id, "tree", signal);
-    for (const child of children(tree, plan.baseCommit.length / 2)) {
+    for (const child of children(tree, baseCommit.length / 2)) {
       guard();
       if (++entries > backendLimits.entries) reject();
       const path = prefix + child.name;
@@ -90,18 +95,94 @@ async function readTree(root: string, plan: BackendPlan, signal: AbortSignal, gu
       }
     }
   }
-  await visit(await revisionRoot(root, plan.baseCommit, signal), "");
+  await visit(await revisionRoot(root, baseCommit, signal), "");
   if (blobs.size !== pending.size || directories.size) reject();
   const sources: SourceFile[] = [];
   const trusted: SourceFile[] = [];
-  for (const [path, pin] of pending) {
+  for (const pin of pins) {
     guard();
+    const { path } = pin;
     const bytes = await readRevisionObject(root, blobs.get(path)!, "blob", signal);
     if (bytes.length !== pin.size || sha256(bytes) !== pin.digest) reject();
     if (path === "tsconfig.json") checkCompiler(bytes);
     (exported.has(path) ? sources : trusted).push({ path, bytes: new Uint8Array(bytes) });
   }
   return { sources, trusted };
+}
+
+/** The project owner supplies these expectations independently, not by echoing a Sonar request. */
+export interface BaselineSourceApproval {
+  readonly purpose: "observe-baseline-source-once/v1";
+  readonly challenge: string;
+  readonly approved: true;
+  readonly expiresAt: number;
+  readonly repository: typeof backendRepository;
+  readonly baseCommit: string;
+  readonly manifest: SourceManifest;
+  readonly requestDigest: string;
+}
+
+export interface BaselineSourceHost {
+  readonly repository: typeof backendRepository;
+  readonly objectRoot: string;
+  readonly runRoot: string;
+  readonly approve: (challenge: string, signal: AbortSignal) => Promise<BaselineSourceApproval | undefined>;
+}
+
+function record(value: unknown, ...keys: string[]) {
+  if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype ||
+      Reflect.ownKeys(value).length !== keys.length) return false;
+  return keys.every(key => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    return field?.enumerable && "value" in field;
+  });
+}
+
+/** Private staging input boundary. Bind one owner and consume the challenge even on refusal or cancellation. */
+export function createBaselineAcquisition(host: BaselineSourceHost) {
+  const valid = record(host, "repository", "objectRoot", "runRoot", "approve");
+  const { repository, objectRoot, runRoot, approve } = host;
+  let claimed = false;
+  return async (request: BaselineSourceView["identity"], signal: AbortSignal) => {
+    if (claimed || !valid || repository !== backendRepository || signal.aborted) return;
+    claimed = true;
+    try {
+      if (!record(request, "kind", "repository", "baseCommit", "manifestDigest", "requestDigest")) return;
+      const identity = Object.freeze({ ...request });
+      if (identity.kind !== "immutable-git-baseline/v1" || identity.repository !== repository ||
+          !isDigest(identity.manifestDigest) || !isDigest(identity.requestDigest)) return;
+      backendInventory(identity.baseCommit); // Require a full lowercase object ID, not a ref.
+      const budgetEnd = performance.now() + backendLimits.preparationMs;
+      const challenge = randomUUID();
+      const decision = await bounded(signal, () => approve(challenge, signal));
+      if (!decision || !record(decision, "purpose", "challenge", "approved", "expiresAt", "repository", "baseCommit",
+        "manifest", "requestDigest")) return;
+      const { expiresAt, baseCommit, manifest } = decision;
+      const remaining = expiresAt - Date.now();
+      if (decision.purpose !== "observe-baseline-source-once/v1" || decision.challenge !== challenge ||
+          decision.approved !== true || decision.repository !== repository || baseCommit !== identity.baseCommit ||
+          decision.requestDigest !== identity.requestDigest || !Number.isSafeInteger(expiresAt) ||
+          remaining <= 0 || remaining > backendLimits.preparationMs) return;
+      const end = Math.min(budgetEnd, performance.now() + remaining);
+      const expected = reviewedBaseline(manifest);
+      if (expected.digest !== identity.manifestDigest) return;
+      function guard() {
+        if (signal.aborted || Date.now() >= expiresAt || performance.now() >= end) {
+          throw new VerificationFailure("INVALID_BASELINE_SOURCE", "Inactive baseline source grant.");
+        }
+      }
+      guard();
+      await checkIsolation(runRoot, objectRoot);
+      guard();
+      const { sources } = await readTree(objectRoot, baseCommit, expected.files, signal, guard);
+      const baseline = validateSourceManifest(backendSources, sources, expected);
+      guard();
+      return { runRoot, objectRoot, identity, baseline, sources, guard, expiresAt };
+    } catch {
+      // No stage yet. A clean refusal never exposes host errors, paths or partial inputs.
+      return undefined;
+    }
+  };
 }
 
 function checkArtifact(input: VerificationInput, artifact: BackendHost["artifact"], grant: RevisionGrant) {
@@ -129,7 +210,8 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
       !validFormatting(before, after, verifyEdit(input, before, after))) reject();
   guard();
 
-  const { sources: original, trusted } = await readTree(host.revision.objectRoot, plan, signal, guard);
+  const pins = [...plan.expected.files, ...plan.inputs];
+  const { sources: original, trusted } = await readTree(host.revision.objectRoot, plan.baseCommit, pins, signal, guard);
   const baseline = validateSourceManifest(backendSources, original, plan.expected);
   if (baseline.files.find(file => file.path === repairTarget)?.digest !== before.hash) reject();
   const proposed = original.map(({ path, bytes }) => ({ path, bytes: new Uint8Array(path === repairTarget ? edited : bytes) }));

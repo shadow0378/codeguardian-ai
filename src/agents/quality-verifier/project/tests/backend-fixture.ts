@@ -11,7 +11,7 @@ import { PatchStore } from "../../../code-repair/patch.js";
 import { sha256 } from "../../../code-repair/workspace.js";
 import { classify, makeTask } from "../../../task-planner/policy.js";
 import { createSourceManifest, type SourceFile } from "../../shared/manifest.js";
-import type { BackendHost } from "../backend.js";
+import type { BackendHost, BaselineSourceHost } from "../backend.js";
 import { backendSources, backendTests, definitions, dependencies, repairTarget } from "../backend-inventory.js";
 import { backendRepository, prepareBackend, type BackendReview } from "../backend-profile.js";
 import { compareDigests as comparePaths } from "../policy.js";
@@ -110,12 +110,31 @@ async function objects(t: TestContext, entries: Entry[], algorithm: Options["alg
   return { root, runRoot, blobs, commit };
 }
 
+async function backendObjects(t: TestContext, options: Options) {
+  const pinned = support(options.tsconfig).map(file => options.imageContext?.find(row => row.path === file.path) ?? file);
+  const entries: Entry[] = [...sources(options.before), ...pinned];
+  options.tree?.(entries);
+  return { git: await objects(t, entries, options.algorithm), pinned };
+}
+
+// Independent synthetic project owner. No TaskInput, patch, candidate, pair or verification grant.
+export async function baselineFixture(t: TestContext, options: Pick<Options, "algorithm" | "tree" | "before"> = {}) {
+  const manifest = createSourceManifest(backendSources, sources(options.before));
+  const { git } = await backendObjects(t, options);
+  function owner(requestDigest: string): BaselineSourceHost {
+    return { repository: backendRepository, runRoot: git.runRoot, objectRoot: git.root,
+      async approve(challenge) {
+        return { purpose: "observe-baseline-source-once/v1", approved: true, challenge, expiresAt: Date.now() + 60_000,
+          repository: backendRepository, baseCommit: git.commit.id, manifest, requestDigest };
+      }
+    };
+  }
+  return { git, manifest, owner };
+}
+
 export async function backendFixture(t: TestContext, options: Options = {}) {
   const { before = original, after = edited, line = 2, retry = 0 } = options;
-  const pinned = support(options.tsconfig).map(file => options.imageContext?.find(row => row.path === file.path) ?? file);
-  const entries: Entry[] = [...sources(before), ...pinned];
-  options.tree?.(entries);
-  const git = await objects(t, entries, options.algorithm);
+  const { git, pinned } = await backendObjects(t, options);
   const base = reviewFor(git.commit.id, before, options.tsconfig);
   const review = { ...base, ...options.harness, baseline: { ...base.baseline, digest: options.baselineDigest ?? base.baseline.digest },
     trusted: pinned.map(({ path, bytes }) => ({ path, size: bytes.length, digest: sha256(bytes) })) };

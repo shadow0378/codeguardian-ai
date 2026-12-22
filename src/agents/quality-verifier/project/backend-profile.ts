@@ -38,6 +38,16 @@ function pins(files: readonly SourceEntry[], paths: readonly string[]) {
   }));
 }
 
+// Shared path and size pins only. The Git reader must still measure the actual bytes.
+export function reviewedBaseline(baseline: SourceManifest) {
+  const { inventoryDigest, digest } = baseline;
+  const files = pins(baseline.files, backendSources);
+  const expected = Object.freeze({ kind: "source-manifest/v1", inventoryDigest, files, digest } as const);
+  if (!isDigest(inventoryDigest) || !isDigest(digest) || !isDeepStrictEqual(expected, baseline) ||
+      files.reduce((total, file) => total + file.size, 0) > backendLimits.treeBytes) invalid();
+  return expected;
+}
+
 function reviewedCases(cases: BackendReview["cases"], backendTests: readonly string[]) {
   if (!Array.isArray(cases) || cases.length !== backendTests.length) invalid();
   let count = 0;
@@ -57,10 +67,8 @@ export function prepareBackend(review: BackendReview) {
   if (repository !== backendRepository || !isDigest(harnessDigest) ||
       !isDeepStrictEqual(review, { repository, baseCommit, baseline, trusted, cases, harnessDigest, timeoutMs })) invalid();
 
-  const { inventoryDigest, digest } = baseline;
-  const files = pins(baseline.files, backendSources);
-  const expected = Object.freeze({ kind: "source-manifest/v1", inventoryDigest, files, digest } as const);
-  if (!isDigest(inventoryDigest) || !isDigest(digest) || !isDeepStrictEqual(expected, baseline)) invalid();
+  const expected = reviewedBaseline(baseline);
+  const { inventoryDigest, digest, files } = expected;
   const { compiler, definitions, tests: backendTests } = backendInventory(baseCommit);
   const inputs = pins(trusted, [...definitions, ...dependencies].sort(compareDigests));
   const all = [...files, ...inputs];
