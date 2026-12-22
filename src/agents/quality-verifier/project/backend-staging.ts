@@ -199,9 +199,10 @@ export function createBaselineProvider(host: BaselineSourceHost): MockHandoffHos
     let lease: ReturnType<typeof deadline> | undefined;
     let owned: OwnedTree | undefined;
     let confirm: (() => void) | undefined;
-    try {
+
+    async function stage() {
       const inputs = await acquire(identity, budget.signal);
-      if (!inputs) return "disposed";
+      if (!inputs) return;
       const { baseline, guard, expiresAt } = inputs;
       lease = deadline(Math.max(0, expiresAt - Date.now()), budget.signal);
       const revoke = new AbortController();
@@ -253,18 +254,26 @@ export function createBaselineProvider(host: BaselineSourceHost): MockHandoffHos
       // Not the consumer's second read: this independent check can still veto a buffered result.
       await measure();
       if (failed) throw invalidBaseline();
+    }
+
+    let operationFailure: VerificationFailure | undefined;
+    try {
+      await stage();
     } catch {
-      // No visit is a clean refusal. After a visit the handoff must not publish on owner failure.
-      // The observer checks its own cancellation signal again after confirmed disposal.
-      if (confirm && !signal.aborted) throw invalidBaseline();
+      // No visit is a clean refusal. The observer rechecks cancellation after disposal.
+      if (confirm && !signal.aborted) operationFailure = invalidBaseline();
     } finally {
       lease?.close();
       budget.close();
-      if (owned && !await owned.dispose()) {
-        throw new VerificationFailure("BACKEND_CLEANUP_UNCONFIRMED", "Cannot confirm backend staging cleanup.");
-      }
-      outstanding = false;
     }
+    // Cleanup takes precedence. Retain only the sanitized operation failure, never private details.
+    if (owned && !await owned.dispose().catch(() => false)) {
+      const failure = new VerificationFailure("BACKEND_CLEANUP_UNCONFIRMED", "Cannot confirm backend staging cleanup.");
+      if (operationFailure) failure.cause = operationFailure;
+      throw failure;
+    }
+    outstanding = false;
+    if (operationFailure) throw operationFailure;
     if (!signal.aborted) confirm?.();
     return "disposed";
   };
