@@ -49,8 +49,10 @@ test("reviewed scope matches the TypeScript project and all backend test entries
   const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
     .map(name => `src/${name.replaceAll("\\", "/")}`);
   validateBackendInventory(revision, compiler, tests);
-  assert.equal(compiler.length, 171);
+  assert.equal(compiler.length, 172);
   assert.equal(tests.length, 50);
+  assert.ok(compiler.includes(handoff) && backendInventory(revision).definitions.includes(handoff));
+  assert.ok(!tests.includes(handoff) && !backendSources.includes(handoff));
   assert.ok(tests.includes(evidencePaths[2]));
   assert.ok(evidencePaths.every(path => compiler.includes(path) && !backendSources.includes(path)));
   assert.ok(tests.includes(baselinePaths[1]));
@@ -69,10 +71,13 @@ const baselinePaths = ["src/agents/quality-verifier/sonar/baseline.ts",
 const evidencePaths = ["src/agents/quality-verifier/project/backend-evidence.ts",
   "src/agents/quality-verifier/project/backend-execution.ts", "src/agents/quality-verifier/project/tests/backend-evidence.test.ts"];
 
+const handoff = "src/agents/quality-verifier/sonar/handoff.ts";
+const sinceBaseline = [...evidencePaths, handoff];
+
 for (const [pr, commit, compilerCount, testCount, additions] of [
-  [32, "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7", 164, 47, [...stagingPaths, ...baselinePaths, ...evidencePaths].sort()],
-  [33, "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01", 166, 48, [...baselinePaths, ...evidencePaths].sort()],
-  [34, "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739", 168, 49, evidencePaths]
+  [32, "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7", 164, 47, [...stagingPaths, ...baselinePaths, ...sinceBaseline].sort()],
+  [33, "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01", 166, 48, [...baselinePaths, ...sinceBaseline].sort()],
+  [34, "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739", 168, 49, sinceBaseline]
 ] as const) {
   test(`PR #${pr} retains its exact reviewed profile without accepting a downgrade`, () => {
     const { compiler, tests } = backendInventory(commit);
@@ -100,7 +105,7 @@ test("only the PR #30 merge admits the pre-preparation layout, including scanner
   const review = reviewFor(merge);
   assert.throws(() => prepareBackend(review));
   const addedSinceMerge = new Set([
-    ...stagingPaths, ...baselinePaths, ...evidencePaths,
+    ...stagingPaths, ...baselinePaths, ...sinceBaseline,
     "src/agents/quality-verifier/project/backend-image.ts", "src/agents/quality-verifier/project/tests/backend-image.test.ts",
     "src/agents/quality-verifier/sonar/controlled.ts", "src/agents/quality-verifier/sonar/transport.ts",
     "src/agents/quality-verifier/sonar/tests/controlled.test.ts"
