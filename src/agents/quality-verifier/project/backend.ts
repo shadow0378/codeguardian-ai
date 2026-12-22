@@ -11,7 +11,8 @@ import { createSourceManifest, validateSourceManifest, type SourceEntry, type So
 import type { BaselineSourceView } from "../sonar/handoff.js";
 import { readBase, VerificationFailure, type VerificationInput } from "../workspace.js";
 import { backendInventory, backendSources, dependencies, repairTarget } from "./backend-inventory.js";
-import { backendImageDefinition, prepareBackendImage, type BackendImageReview } from "./backend-image.js";
+import { backendBuildControls, backendImageDefinition, backendToolchainSpec, prepareBackendImage,
+  type BackendImageReview } from "./backend-image.js";
 import { backendLimits, backendRepository, prepareBackend, reviewedBaseline, type BackendPlan, type BackendReview } from "./backend-profile.js";
 import { isDigest } from "./policy.js";
 import type { DockerProjectHost } from "./docker.js";
@@ -63,9 +64,23 @@ function checkCompiler(bytes: Buffer) {
   })) reject();
 }
 
-// Both grants require the complete reviewed Git layout. Only open blobs pinned for this purpose:
-// baseline observation checks the names and modes of support inputs but never reads those blobs.
-async function readTree(root: string, baseCommit: string, pins: readonly SourceEntry[], signal: AbortSignal, guard: () => void) {
+// Canonical Git order. The document is layout-only, not an image input or a builder control.
+const backendDirectory = [...backendBuildControls, { name: "README.md",
+  sha1: "c218d38d9a91a100df31ea7ecdaf756f9ec110f3",
+  sha256: "d9e78a941095a964448cac8e68f30f6e3c14be04f5d21bdce30a0a262a29610f" }];
+// 3aec218: accept only the complete previous set, never a mix of old and new pins.
+const previousDirectory = [
+  { name: "Dockerfile", sha1: "13437ea5d36ffa66686acf5a2583c0fa865fe527",
+    sha256: "51b7860c9a487a80b437d4e36d8e0623f4283d5956d4067dc33c8dcc4c93cef2",
+    digest: "b4b3323e042b5d0c2712aa460c1a17356ce3d9dfa302c7a21d27eb23e95d9604" },
+  backendBuildControls[1], // Identical deny-by-default filter.
+  { name: "README.md", sha1: "eb7b651aee5820024633b689f14e1f3c49ae6ec3",
+    sha256: "96369e66c3da433dfa616f865b7e5fe933474d36c29347be83e2490afb8cf48e" }
+];
+
+// Both grants require the complete reviewed Git layout. Baseline observation never opens support blobs.
+async function readTree(root: string, baseCommit: string, purpose: "baseline" | "pair", pins: readonly SourceEntry[],
+                        signal: AbortSignal, guard: () => void) {
   const { definitions } = backendInventory(baseCommit);
   const pending = new Set([...backendSources, ...definitions, ...dependencies]);
   const directories = new Set<string>();
@@ -77,6 +92,29 @@ async function readTree(root: string, baseCommit: string, pins: readonly SourceE
   const exported = new Set(backendSources);
   const blobs = new Map<string, string>();
   let entries = 0;
+  let preparationPolicy: string = backendImageDefinition.policy;
+  // Older revisions have no such directory. If present it must match in full;
+  // it never contributes files to either source manifests or staged support.
+  async function checkBackendDirectory(id: string) {
+    const tree = await readRevisionObject(root, id, "tree", signal);
+    const format = baseCommit.length === 40 ? "sha1" : "sha256";
+    let index = 0;
+    let directory = previousDirectory;
+    for (const child of children(tree, baseCommit.length / 2)) {
+      guard();
+      if (index === 0 && child.id === backendBuildControls[0][format]) {
+        directory = backendDirectory;
+        preparationPolicy = backendToolchainSpec.preparationPolicy;
+      }
+      const pin = directory[index++];
+      if (++entries > backendLimits.entries || !pin || child.directory || child.name !== pin.name || child.id !== pin[format]) reject();
+      if (purpose === "pair" && "digest" in pin) {
+        const bytes = await readRevisionObject(root, child.id, "blob", signal);
+        if (sha256(bytes) !== pin.digest) reject();
+      }
+    }
+    if (index !== directory.length) reject();
+  }
   async function visit(id: string, prefix: string) {
     guard();
     const tree = await readRevisionObject(root, id, "tree", signal);
@@ -86,6 +124,10 @@ async function readTree(root: string, baseCommit: string, pins: readonly SourceE
       const path = prefix + child.name;
       if (child.directory) {
         if (excludedTrees.has(path)) continue;
+        if (path === "docker/backend") {
+          await checkBackendDirectory(child.id);
+          continue;
+        }
         if (!directories.delete(path)) reject();
         await visit(child.id, `${path}/`);
       } else {
@@ -107,7 +149,7 @@ async function readTree(root: string, baseCommit: string, pins: readonly SourceE
     if (path === "tsconfig.json") checkCompiler(bytes);
     (exported.has(path) ? sources : trusted).push({ path, bytes: new Uint8Array(bytes) });
   }
-  return { sources, trusted };
+  return { sources, trusted, preparationPolicy };
 }
 
 /** The project owner supplies these expectations independently, not by echoing a Sonar request. */
@@ -174,7 +216,7 @@ export function createBaselineAcquisition(host: BaselineSourceHost) {
       guard();
       await checkIsolation(runRoot, objectRoot);
       guard();
-      const { sources } = await readTree(objectRoot, baseCommit, expected.files, signal, guard);
+      const { sources } = await readTree(objectRoot, baseCommit, "baseline", expected.files, signal, guard);
       const baseline = validateSourceManifest(backendSources, sources, expected);
       guard();
       return { runRoot, objectRoot, identity, baseline, sources, guard, expiresAt };
@@ -211,7 +253,8 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
   guard();
 
   const pins = [...plan.expected.files, ...plan.inputs];
-  const { sources: original, trusted } = await readTree(host.revision.objectRoot, plan.baseCommit, pins, signal, guard);
+  const { sources: original, trusted, preparationPolicy } = await readTree(host.revision.objectRoot, plan.baseCommit,
+    "pair", pins, signal, guard);
   const baseline = validateSourceManifest(backendSources, original, plan.expected);
   if (baseline.files.find(file => file.path === repairTarget)?.digest !== before.hash) reject();
   const proposed = original.map(({ path, bytes }) => ({ path, bytes: new Uint8Array(path === repairTarget ? edited : bytes) }));
@@ -229,7 +272,7 @@ async function reconstruct(host: Pick<BackendHost, "revision" | "artifact" | "re
       return (phase === "baseline" ? original : proposed).map(({ path, bytes }) => ({ path, bytes: new Uint8Array(bytes) }));
     }
   } as const);
-  return { pair, attempt, trusted, guard };
+  return { pair, attempt, trusted, guard, preparationPolicy };
 }
 
 async function authorizedBackend(host: BackendHost, request: VerificationInput, signal?: AbortSignal) {
@@ -280,6 +323,7 @@ export async function reconstructStagingInputs(host: BackendHost, request: Verif
   const inputs = await authorizedBackend(host, request, signal);
   const { pair: { plan }, trusted, guard } = inputs;
   guard();
+  if (image.preparationPolicy !== inputs.preparationPolicy) reject();
   const { compiler, tests } = backendInventory(plan.baseCommit);
   const files = trusted.filter(file => Object.hasOwn(backendImageDefinition.context, file.path));
   const preparation = prepareBackendImage(image, { compiler, tests, files });

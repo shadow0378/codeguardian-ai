@@ -1,0 +1,5 @@
+# Defense in depth only: never pass a checkout as the context.
+**
+!package-lock.json
+!package.json
+!tsconfig.json
