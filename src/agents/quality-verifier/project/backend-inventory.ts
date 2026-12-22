@@ -100,7 +100,12 @@ const handoffSupport = [...baselineSupport, ...modules("src/agents/quality-verif
   "src/agents/quality-verifier/sonar/handoff.ts"];
 const handoffTests = [...baselineTests, "src/agents/quality-verifier/project/tests/backend-evidence.test.ts"];
 const handoff = layout(handoffSupport, handoffTests);
-const current = layout(handoffSupport, [...handoffTests, "src/agents/quality-verifier/project/tests/backend-baseline.test.ts"]);
+const providerTests = [...handoffTests, "src/agents/quality-verifier/project/tests/backend-baseline.test.ts"];
+const provider = layout(handoffSupport, providerTests);
+const runnerSupport = [...handoffSupport,
+  ...modules("src/agents/quality-verifier/project", "backend-reporter", "backend-runner", "backend-supervisor"),
+  ...modules("src/agents/quality-verifier/project/tests", "runner-cases", "runner-child")];
+const current = layout(runnerSupport, [...providerTests, "src/agents/quality-verifier/project/tests/backend-runner.test.ts"]);
 export const { tests: backendTests, definitions } = current;
 
 export function backendInventory(baseCommit: string) {
@@ -112,6 +117,7 @@ export function backendInventory(baseCommit: string) {
   if (baseCommit === "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01") return staged;
   if (baseCommit === "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739") return baseline;
   if (baseCommit === "fb43a15bfd0a09ec9dff9675dc97eb02fd86aa0d") return handoff;
+  if (baseCommit === "e9d5d7639c5bedfe19ca533cc29426452e2919bb") return provider;
   return current;
 }
 
