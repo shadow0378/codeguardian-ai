@@ -68,14 +68,18 @@ function same(a: Owner | undefined, b: Owner) {
   return a?.execution === b.execution && a.request === b.request && a.owner === b.owner;
 }
 
+type EvidenceId = `task:${string}` | `analysis:${string}`;
+
 // Validate history inside the same writer transaction as admission or completion. No expiry-based takeover.
-function transition(store: BaselineClaimStore, next: Owner, action: "claimed" | "check" | Terminal) {
+function transition(store: BaselineClaimStore, next: Owner, action: "claimed" | "check" | Terminal | EvidenceId) {
   if (!isDigest(store.id)) invalid();
   return transaction(location(store.parent, false), db => {
     if (db.prepare("PRAGMA integrity_check").get()?.integrity_check !== "ok") invalid();
     const checkpoint = db.prepare("SELECT * FROM checkpoint").all();
     const executions = new Set<string>();
     const requests = new Set<string>();
+    const evidence = new Set<string>();
+    let phase: "task" | "analysis" | "captured" = "task";
     let active: Owner | undefined;
     let blocked = false;
     let size = 0;
@@ -89,6 +93,11 @@ function transition(store: BaselineClaimStore, next: Owner, action: "claimed" | 
         executions.add(execution);
         requests.add(request);
         active = identity;
+        phase = "task";
+      } else if (/^(task|analysis):[a-f0-9]{64}$/.test(state)) {
+        if (!same(active, identity) || !state.startsWith(`${phase}:`) || evidence.has(state)) invalid();
+        evidence.add(state);
+        phase = phase === "task" ? "analysis" : "captured";
       } else {
         blocked = state === "blocked";
         if (!same(active, identity) || (!blocked && state !== "complete" && state !== "failed")) invalid();
@@ -101,6 +110,10 @@ function transition(store: BaselineClaimStore, next: Owner, action: "claimed" | 
       if (executions.has(next.execution) || requests.has(next.request)) return false;
       if (active || blocked) invalid();
     } else if (!same(active, next)) invalid();
+    if (action.includes(":")) {
+      if (!action.startsWith(`${phase}:`)) invalid();
+      if (evidence.has(action)) return false;
+    }
     if (action !== "check") {
       db.prepare("INSERT INTO ledger VALUES (?, ?, ?, ?, ?)").run(++size, next.execution, next.request, next.owner, action);
       db.prepare("UPDATE checkpoint SET size = ?, digest = ?").run(size, link(digest, size, next, action));
@@ -117,6 +130,10 @@ export function claimBaseline(location: BaselineClaimStore, operationId: string,
   if (!transition(store, identity, "claimed")) return;
   return Object.freeze({
     check() { transition(store, identity, "check"); },
+    reserve(kind: "task" | "analysis", id: string) {
+      if ((kind !== "task" && kind !== "analysis") || !identifier(id)) invalid();
+      return transition(store, identity, `${kind}:${sha256(id)}`);
+    },
     finish(state: Terminal) {
       if (state !== "complete" && state !== "failed" && state !== "blocked") invalid();
       transition(store, identity, state);

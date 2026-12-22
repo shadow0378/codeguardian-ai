@@ -6,7 +6,8 @@ import { authorizeBaseline, type BaselineAuthority } from "./authorization.js";
 import { claimBaseline } from "./claims.js";
 import { validateSourceManifest, type SourceManifest } from "../shared/manifest.js";
 import { canonicalDigest, fields, identifier, inventory, timestamp } from "./binding.js";
-import { invocation, stagedFiles, submittedTask, type ScannerExit, type ScannerInvocation, type ScannerStage } from "./controlled.js";
+import { invocation, stagedFiles, submittedTask, superviseBaseline, type MockScannerSupervisor,
+  type ScannerExit, type ScannerInvocation, type ScannerStage, type SupervisionFailure } from "./controlled.js";
 import type { MockAnalysis } from "./evidence.js";
 import { matchesHandoff, withBaselineSource, type MockHandoffHost } from "./handoff.js";
 import type { MockClock, MockCommand } from "./lifecycle.js";
@@ -85,8 +86,8 @@ export interface MockBaselineHost {
 
 const offline = { kind: "mock-baseline-observation/v1", verified: false, externalConfirmation: false,
   candidateAnalyzed: false, repairVerified: false } as const;
-type Failure = "disabled" | "claim-unavailable" | "invalid-request" | "unauthorized" | "expired" | "replayed" | "cancelled" |
-  "source-rejected" | "cleanup-unconfirmed" | "unsupported-configuration" | "submission-uncertain" | "analysis-failed" |
+type Failure = SupervisionFailure | "disabled" | "claim-unavailable" | "invalid-request" | "unauthorized" | "expired" | "replayed" | "cancelled" |
+  "source-rejected" | "unsupported-configuration" | "analysis-failed" |
   "attribution-unavailable" | "incomplete-evidence" | "inconsistent-scope";
 export type BaselineResult = typeof offline & (
   | { readonly state: Failure }
@@ -110,7 +111,7 @@ function measure(stage: MockBaselineStage, request: BaselineRequest, expected: S
   }
 }
 
-function stopped(state: Failure): BaselineResult {
+function stopped(state: Failure) {
   return { ...offline, state };
 }
 
@@ -159,28 +160,51 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
   return (review: BaselineReview, approval?: MockBaselineApproval, cancel?: AbortSignal) => observe(review, approval, cancel);
 }
 
-interface Admission {
-  readonly authority: BaselineAuthority;
-  claim?: ReturnType<typeof claimBaseline>;
-  attempted?: boolean;
+export interface SupervisedHandoffHost extends MockHandoffHost {
+  readonly supervisor: MockScannerSupervisor;
 }
 
+interface Admission {
+  readonly authority: BaselineAuthority;
+  readonly supervisor: MockScannerSupervisor;
+  claim?: ReturnType<typeof claimBaseline>;
+  attempted?: boolean;
+  executionDigest?: string;
+  unconfirmed?: "termination-unconfirmed" | "cleanup-unconfirmed";
+}
+
+// Raw scanner and service identifiers stay inside the observer, even on success.
+export type SupervisedResult = typeof offline & ({ readonly state: Failure } | {
+  readonly state: "target-observed" | "target-absent";
+  readonly requestDigest: string;
+  readonly executionDigest: string;
+  readonly evidenceDigest: string;
+  readonly qualityGate: MockAnalysis["qualityGate"];
+});
+
 /** Trusted host entry point. Still simulation only; no candidate, credential, process or network capability. */
-export function createAuthorizedBaselineObserver(clock: MockClock, host: MockHandoffHost, authority: BaselineAuthority) {
+export function createAuthorizedBaselineObserver(clock: MockClock, host: SupervisedHandoffHost, authority: BaselineAuthority) {
   const observe = observer(clock, host);
-  return async (review: BaselineReview, cancel?: AbortSignal): Promise<BaselineResult> => {
+  return async (review: BaselineReview, cancel?: AbortSignal): Promise<SupervisedResult> => {
     if (host?.mode !== "simulated-baseline-handoff/v1" || !authority) return stopped("unauthorized");
-    const admission: Admission = { authority };
+    const { supervisor } = host;
+    if (supervisor?.mode !== "simulated-scanner-supervisor/v1" || typeof supervisor.prepare !== "function" ||
+        typeof supervisor.stopAndReap !== "function" || typeof supervisor.cleanup !== "function") return stopped("disabled");
+    const admission: Admission = { authority, supervisor };
     const result = await observe(review, undefined, cancel, admission);
-    if (!admission.claim) return result;
-    const complete = result.state === "target-observed" || result.state === "target-absent";
-    const blocked = admission.attempted || result.state === "cleanup-unconfirmed";
+    const { claim, executionDigest, unconfirmed } = admission;
+    const blocked = unconfirmed || admission.attempted || result.state === "cleanup-unconfirmed";
     try {
-      admission.claim.finish(complete ? "complete" : blocked ? "blocked" : "failed");
+      if (!unconfirmed && claim && executionDigest && "evidenceDigest" in result) {
+        claim.finish("complete");
+        return { ...offline, state: result.state, qualityGate: result.qualityGate, requestDigest: result.requestDigest,
+          executionDigest, evidenceDigest: canonicalDigest({ executionDigest, captureDigest: result.evidenceDigest }) };
+      }
+      claim?.finish(blocked ? "blocked" : "failed");
     } catch {
       return stopped("claim-unavailable"); // Never publish without a durable terminal transition.
     }
-    return result;
+    return stopped(unconfirmed ?? ("evidenceDigest" in result ? "incomplete-evidence" : result.state));
   };
 }
 
@@ -245,24 +269,42 @@ function observer(clock: MockClock, host?: MockBaselineHost | MockHandoffHost) {
       if (previous === undefined) return stopped("unsupported-configuration");
       failure = "source-rejected";
       const inspect = async (stage: MockBaselineStage, activeSignal: AbortSignal): Promise<BaselineResult> => {
-        let submitted: number;
+        let submitted = 0;
         let taskId: string | undefined;
         try {
           if (!measure(stage, request, manifest)) return stopped("source-rejected");
           const spec = invocation("baseline", request.buildString ?? undefined);
+          const simulate = (active: AbortSignal) => {
+            active.throwIfAborted();
+            submitted = guard();
+            uncertain = true;
+            failure = "submission-uncertain";
+            return stage.simulate(spec, active);
+          };
           if (admission) {
-            failure = "claim-unavailable";
-            if (!admission.claim) return stopped(failure);
-            admission.claim.check();
+            const { claim } = admission;
+            if (!claim) return stopped("claim-unavailable");
+            guard();
+            const outcome = await superviseBaseline(admission.supervisor, clock, request, spec, activeSignal, active => {
+              // Once launch is entered, even a last-moment mismatch must preserve the destination barrier.
+              admission.attempted = true;
+              claim.check();
+              if (!measure(stage, request, manifest)) throw new Error("Invalid scanner source");
+              return simulate(active);
+            });
+            if (typeof outcome === "string") {
+              if (outcome === "termination-unconfirmed" || outcome === "cleanup-unconfirmed") admission.unconfirmed = outcome;
+              return stopped(outcome);
+            }
+            guard();
+            taskId = outcome.taskId;
+            admission.executionDigest = outcome.executionDigest;
+            if (!claim.reserve("task", taskId)) return stopped("replayed");
+          } else {
+            const exit = await bounded(activeSignal, () => simulate(activeSignal));
+            guard();
+            taskId = submittedTask(exit, operationDigest, request);
           }
-          activeSignal.throwIfAborted();
-          submitted = guard();
-          if (admission) admission.attempted = true;
-          uncertain = true;
-          failure = "submission-uncertain";
-          const exit = await bounded(activeSignal, () => stage.simulate(spec, activeSignal));
-          guard();
-          taskId = submittedTask(exit, operationDigest, request);
           if (!taskId || tasks.has(taskId)) return stopped("submission-uncertain");
           tasks.add(taskId);
           if (!measure(stage, request, manifest)) return stopped("source-rejected");
@@ -285,6 +327,7 @@ function observer(clock: MockClock, host?: MockBaselineHost | MockHandoffHost) {
             const { analysisId } = reply;
             if (!fields(reply, "operationDigest", "status", "taskId", "analysisId") || !identifier(analysisId) ||
                 analysisId === previous || analyses.has(analysisId)) return stopped("attribution-unavailable");
+            if (admission && !admission.claim?.reserve("analysis", analysisId)) return stopped("replayed");
             analyses.add(analysisId);
             uncertain = false;
             const command = Object.freeze({ ...operation, action: "retrieve", taskId, analysisId } as const);

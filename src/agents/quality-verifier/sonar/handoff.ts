@@ -41,11 +41,14 @@ function scannerStage(host: MockHandoffHost, request: BaselineRequest, entries: 
   };
   return {
     provenance: { kind: request.provenance, repository: request.repository, baseCommit: request.baseCommit },
-    scannerDigest: host.scanner.scannerDigest,
+    get scannerDigest() { return host.scanner.scannerDigest; },
     readAll,
     simulate(spec, signal) {
       const correlation = Object.freeze({ operationDigest: request.operationDigest, inputDigest: request.digest });
-      return host.scanner.simulate(spec, correlation, readAll, signal);
+      return host.scanner.simulate(spec, correlation, () => {
+        signal.throwIfAborted();
+        return readAll();
+      }, signal);
     },
     dispose() {
       if (!disposed) {
