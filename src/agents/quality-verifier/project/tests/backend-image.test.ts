@@ -5,12 +5,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { sha256 } from "../../../code-repair/workspace.js";
-import { backendBuildDigest, backendImageDefinition, prepareBackendImage, type BackendImageReview } from "../backend-image.js";
+import { backendBuildControls, backendBuildDigest, backendImageDefinition, prepareBackendImage, type BackendImageReview } from "../backend-image.js";
 import { backendInventory, backendSources, repairTarget, validateBackendInventory } from "../backend-inventory.js";
 import { prepareBackend, type BackendReview } from "../backend-profile.js";
-import { reconstructBackend } from "../backend.js";
+import { createBaselineAcquisition, reconstructBackend } from "../backend.js";
 import { dockerPolicy, dockerSuiteHash, imageLabels, validImage } from "../docker-profile.js";
-import { backendFixture, reviewFor } from "./backend-fixture.js";
+import { backendFixture, baselineFixture, reviewFor } from "./backend-fixture.js";
 import { mockImage } from "./docker-fixture.js";
 
 const root = fileURLToPath(new URL("../../../../../", import.meta.url));
@@ -140,6 +140,60 @@ test("reconstruction recognizes the two new Sonar documents without exporting th
   assert.deepEqual(pair.sources("baseline").map(file => file.path), backendSources);
   assert.equal(pair.binding.filePath, repairTarget);
   assert.equal(pair.verified, false);
+});
+
+// The staged regression tree deliberately has no builder controls. Model the exact Git
+// references without supplying their blobs: only baseline observation may accept this.
+const directory = [
+  ["Dockerfile", "51b7860c9a487a80b437d4e36d8e0623f4283d5956d4067dc33c8dcc4c93cef2"],
+  ["Dockerfile.dockerignore", "6263fd4bbd40011e95c58cb5fc227f22cdeb40cca7ac77893da125c8447d3ded"],
+  ["README.md", "96369e66c3da433dfa616f865b7e5fe933474d36c29347be83e2490afb8cf48e"]
+].map(([name, missingBlobId]) => ({ path: `docker/backend/${name}`, missingBlobId, bytes: Buffer.alloc(0) }));
+
+async function observe(t: import("node:test").TestContext, files: readonly { path: string; bytes: Buffer; mode?: string; missingBlobId?: string }[]) {
+  const { git, manifest, owner } = await baselineFixture(t, { tree(entries) { entries.push(...files); } });
+  const requestDigest = sha256("offline observation");
+  const host = owner(requestDigest);
+  return createBaselineAcquisition(host)({ kind: "immutable-git-baseline/v1", repository: host.repository,
+    baseCommit: git.commit.id, manifestDigest: manifest.digest, requestDigest }, new AbortController().signal);
+}
+
+test("exact backend directory and absent historical directory preserve the source-only grant", async t => {
+  const historical = await observe(t, []);
+  const current = await observe(t, directory);
+  assert.ok(historical && current);
+  assert.deepEqual(current.baseline, historical.baseline);
+  assert.deepEqual(current.sources.map(file => file.path), backendSources);
+  const { host, input } = await backendFixture(t, { tree(entries) { entries.push(...directory); } });
+  // A matching tree alone cannot substitute for the raw control blobs in a paired review.
+  await assert.rejects(reconstructBackend(host, input), { code: "INVALID_BACKEND_INPUT" });
+});
+
+test("only the exact regular backend entries are recognized, including both control identities", async t => {
+  const [recipe, filter, doc] = directory;
+  for (const files of [
+    [recipe, filter], [recipe, doc], [filter, doc],
+    ...directory.map(entry => directory.map(file => file === entry ? { path: file.path, bytes: Buffer.from("changed") } : file)),
+    ...["docker/backend/extra", "docker/backend/sub/file", "docker/backend/../escape", "docker/other/file",
+      "docker/backend/dockerfile", recipe.path].map(path => [...directory, { ...recipe, path }]),
+    [{ ...recipe, path: "docker/Backend/Dockerfile" }, filter, doc],
+    ...["120000", "160000", "100755"].map(mode => [{ ...recipe, mode }, filter, doc])
+  ]) assert.equal(await observe(t, files), undefined);
+});
+
+test("builder controls cannot extend v1 context, compiler inventory, repair scope or execution authority", async () => {
+  const { review, inputs } = await fixture();
+  assert.deepEqual(backendBuildControls.map(pin => pin.name), ["Dockerfile", "Dockerfile.dockerignore"]);
+  assert.equal(backendBuildDigest, "89978f30925ea782c6cd579b1b53638f8dd226bf6e18d08e930b420ed083414e");
+  assert.deepEqual([backendImageDefinition.tools.node, backendImageDefinition.tools.npm], ["24.18.0", "12.2.3"]);
+  const plan = prepareBackend(review.backend);
+  for (const { path, bytes } of directory) {
+    assert.ok(!backendSources.includes(path) && !plan.inputs.some(pin => pin.path === path));
+    assert.throws(() => prepareBackendImage(review, { ...inputs, files: [...inputs.files, { path, bytes }] }));
+    assert.throws(() => validateBackendInventory(revision, [...inputs.compiler, path], inputs.tests));
+  }
+  assert.throws(() => prepareBackendImage(review, { ...inputs, controls: backendBuildControls } as typeof inputs));
+  assert.equal(prepareBackendImage(review, inputs).executionAuthorized, false);
 });
 
 test("a deterministic reviewed preparation grants neither an image nor execution or repair", async () => {

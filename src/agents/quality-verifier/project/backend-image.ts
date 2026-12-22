@@ -30,6 +30,19 @@ export const backendImageDefinition = Object.freeze({
 } as const);
 export const backendBuildDigest = sha256(JSON.stringify(backendImageDefinition));
 
+// Separate from v1's three context inputs. Git IDs include the blob header;
+// digest is SHA-256 of the raw payload only. These pins are not build approval.
+export const backendBuildControls = Object.freeze([
+  Object.freeze({ name: "Dockerfile",
+    sha1: "13437ea5d36ffa66686acf5a2583c0fa865fe527",
+    sha256: "51b7860c9a487a80b437d4e36d8e0623f4283d5956d4067dc33c8dcc4c93cef2",
+    digest: "b4b3323e042b5d0c2712aa460c1a17356ce3d9dfa302c7a21d27eb23e95d9604" }),
+  Object.freeze({ name: "Dockerfile.dockerignore",
+    sha1: "910ae30246ab18e3140a3d553e6ba9c0fb6d608c",
+    sha256: "6263fd4bbd40011e95c58cb5fc227f22cdeb40cca7ac77893da125c8447d3ded",
+    digest: "3e2736a108db20b5da7a6f46fbc5d617ea1b1d976b02b123c9a6a542c3e63a46" })
+]);
+
 /** Independently supplied by the private host, not the candidate or an image label. */
 export interface BackendImageReview {
   readonly backend: BackendReview;
