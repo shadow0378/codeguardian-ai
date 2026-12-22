@@ -156,7 +156,7 @@ class OwnedTree {
         await file.close();
       }
     }
-    return { files, digest: sha256(JSON.stringify(["backend-stage-tree/v1", rows])) };
+    return { files, digest: backendTreeDigest(rows) };
   }
 
   dispose() {
@@ -183,6 +183,11 @@ class OwnedTree {
 }
 
 const byPath = (a: { path: string }, b: { path: string }) => compareDigests(a.path, b.path);
+
+/** Shared encoding for independently measured rows and expected pins in canonical path order. */
+export function backendTreeDigest(rows: readonly SourceEntry[]) {
+  return sha256(JSON.stringify(["backend-stage-tree/v1", rows]));
+}
 
 async function measurePhase(tree: OwnedTree, phase: Phase, { pair, image, preparation }: Inputs) {
   const pins = [...pair[phase].files, ...pair.plan.inputs].sort(byPath);

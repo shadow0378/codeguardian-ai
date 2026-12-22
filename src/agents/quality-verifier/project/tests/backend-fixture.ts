@@ -49,6 +49,7 @@ interface Options {
   algorithm?: "sha1" | "sha256";
   tsconfig?: string;
   imageContext?: readonly SourceFile[];
+  harness?: Pick<BackendReview, "cases" | "harnessDigest">;
   baselineDigest?: string;
   tree?: (entries: Entry[]) => void;
   before?: string;
@@ -116,7 +117,7 @@ export async function backendFixture(t: TestContext, options: Options = {}) {
   options.tree?.(entries);
   const git = await objects(t, entries, options.algorithm);
   const base = reviewFor(git.commit.id, before, options.tsconfig);
-  const review = { ...base, baseline: { ...base.baseline, digest: options.baselineDigest ?? base.baseline.digest },
+  const review = { ...base, ...options.harness, baseline: { ...base.baseline, digest: options.baselineDigest ?? base.baseline.digest },
     trusted: pinned.map(({ path, bytes }) => ({ path, size: bytes.length, digest: sha256(bytes) })) };
   const policy = { suiteHash: prepareBackend(review).suiteHash, requireSonar: true };
   const run = { ...reviewedInput().run, repository: backendRepository, baseCommit: git.commit.id };

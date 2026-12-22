@@ -93,8 +93,11 @@ const controlled = layout(controlledSupport, controlledTests);
 const stagingSupport = [...controlledSupport, "src/agents/quality-verifier/project/backend-staging.ts"];
 const stagingTests = [...controlledTests, "src/agents/quality-verifier/project/tests/backend-staging.test.ts"];
 const staged = layout(stagingSupport, stagingTests);
-const current = layout([...stagingSupport, "src/agents/quality-verifier/sonar/baseline.ts"],
-  [...stagingTests, "src/agents/quality-verifier/sonar/tests/baseline.test.ts"]);
+const baselineSupport = [...stagingSupport, "src/agents/quality-verifier/sonar/baseline.ts"];
+const baselineTests = [...stagingTests, "src/agents/quality-verifier/sonar/tests/baseline.test.ts"];
+const baseline = layout(baselineSupport, baselineTests);
+const current = layout([...baselineSupport, ...modules("src/agents/quality-verifier/project", "backend-evidence", "backend-execution")],
+  [...baselineTests, "src/agents/quality-verifier/project/tests/backend-evidence.test.ts"]);
 export const { tests: backendTests, definitions } = current;
 
 export function backendInventory(baseCommit: string) {
@@ -104,6 +107,7 @@ export function backendInventory(baseCommit: string) {
   if (baseCommit === "504563d47a25449b6ac62be4c8d52d075e3a9c33") return merged;
   if (baseCommit === "3f631448b02bd46bc4a58c09cd03c2a371cfbcf7") return controlled;
   if (baseCommit === "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01") return staged;
+  if (baseCommit === "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739") return baseline;
   return current;
 }
 
