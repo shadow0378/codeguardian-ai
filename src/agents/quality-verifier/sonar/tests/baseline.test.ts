@@ -1,20 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { sha256 } from "../../../code-repair/workspace.js";
+import { backendSources, repairTarget } from "../../project/backend-inventory.js";
+import { prepareBackend } from "../../project/backend-profile.js";
+import { original, reviewFor, sources } from "../../project/tests/backend-fixture.js";
 import { createSourceManifest } from "../../shared/manifest.js";
+import type { BaselineSourceView, MockHandoffHost } from "../handoff.js";
 import { createBaselineObserver, prepareBaseline, type BaselineReview, type MockBaselineHost,
   type MockBaselineStage } from "../baseline.js";
 import { verificationDestination } from "../scanner.js";
 import { Clock, pins } from "./simulation.js";
 
 // Independent fixture: no candidate, PatchStore, repair grant, project execution or credential.
-function setup(buildMarker = true) {
+function setup(buildMarker = true, backendText?: string) {
   const start = Date.parse("2026-01-01T00:00:00.000Z");
   const clock = new Clock(start);
   const filePath = "src/agents/task-planner/policy.ts";
   const text = "// synthetic baseline\nconst n = parseInt('8', 10);\n";
-  const files = [{ path: filePath, bytes: Buffer.from(text) }, { path: "src/types.ts", bytes: Buffer.from("export {};\n") }];
-  const manifest = createSourceManifest(files.map(f => f.path), files);
+  const files = backendText === undefined ?
+    [{ path: filePath, bytes: Buffer.from(text) }, { path: "src/types.ts", bytes: Buffer.from("export {};\n") }] : sources(backendText);
+  const manifest = backendText === undefined ? createSourceManifest(files.map(f => f.path), files) :
+    prepareBackend(reviewFor("a".repeat(40), backendText)).expected;
   const destination = verificationDestination(pins, manifest.inventoryDigest);
   const review: BaselineReview = { operationId: "baseline-1", repository: "shadow0378/codeguardian-ai",
     baseCommit: "a".repeat(40), manifest, destination, buildMarker, notBefore: start, expiresAt: start + 60_000,
@@ -277,5 +283,244 @@ test("interruption during launch always disposes the stage without leaking provi
     assert.equal(result.state, problem === "cancel" ? "cancelled" : problem === "expiry" ? "expired" : "submission-uncertain");
     assert.equal(events.at(-1), "dispose");
     assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+});
+
+// D3B.2 has no unpaired owner yet. Use its real reviewed profile, inventory and synthetic raw Git inputs.
+const lf = original.replaceAll("\r\n", "\n");
+function handoff(text = lf) {
+  const fixture = setup(true, text);
+  const { review, approval, clock, entries, events, metadata } = fixture;
+  const lease = new AbortController();
+  const view: BaselineSourceView = {
+    identity: { kind: "immutable-git-baseline/v1", requestDigest: approval.requestDigest,
+      repository: review.repository, baseCommit: review.baseCommit, manifestDigest: review.manifest.digest },
+    async readAll() { events.push("measure"); return entries; }
+  };
+  const host: MockHandoffHost = {
+    mode: "simulated-baseline-handoff/v1", pins, transport: fixture.host.transport,
+    async withBaseline(identity, visit) {
+      events.push("acquire");
+      try {
+        assert.equal(identity.requestDigest, approval.requestDigest);
+        await visit(view, lease.signal);
+      } finally {
+        events.push("release");
+        lease.abort();
+      }
+      return "disposed";
+    },
+    scanner: {
+      scannerDigest: pins.scannerDigest,
+      async simulate(spec, correlation, read) {
+        events.push("scan-double");
+        assert.equal(spec.cwd, "/isolated/baseline/source");
+        assert.deepEqual(correlation, { operationDigest: metadata.operationDigest, inputDigest: metadata.inputDigest });
+        assert.deepEqual(read().map(row => row.path), backendSources);
+        return { exitCode: 0, metadata };
+      }
+    }
+  };
+  const observe = createBaselineObserver(clock, host);
+  const run = (signal?: AbortSignal) => observe(review, approval, signal);
+  return { ...fixture, view, lease, host, observe, run };
+}
+
+test("handoff preserves reviewed Git bytes, revokes the reader and releases only after capture and reread", async () => {
+  for (const text of [lf, original]) {
+    const { run, host, events, entries } = handoff(text);
+    const simulate = host.scanner.simulate;
+    let stale: Parameters<typeof simulate>[2] | undefined;
+    let retained: Uint8Array | undefined;
+    host.scanner.simulate = async (...args) => {
+      stale = args[2];
+      const files = stale();
+      retained = files.find(file => file.path === repairTarget)!.bytes;
+      assert.deepEqual(Buffer.from(retained), Buffer.from(text));
+      for (const [i, file] of files.entries()) {
+        assert.notEqual(file.bytes.buffer, entries[i].bytes.buffer);
+        assert.deepEqual(file.bytes, new Uint8Array(entries[i].bytes));
+      }
+      return simulate(...args);
+    };
+    const result = await run();
+    assert.equal(result.state, "target-observed");
+    assert.equal(result.verified || result.externalConfirmation || result.repairVerified || result.candidateAnalyzed, false);
+    assert.throws(() => stale!());
+    assert.ok(retained!.every(byte => byte === 0));
+    assert.deepEqual(Buffer.from(entries.find(row => row.path === repairTarget)!.bytes), Buffer.from(text));
+    assert.equal((await run()).state, "replayed");
+    assert.deepEqual(events, ["head", "acquire", "measure", "scan-double", "poll", "capture", "measure", "release"]);
+  }
+});
+
+test("approval, dedicated project, reviewed scope and scanner pins must match before opening the owner", async () => {
+  const { observe, review, approval, host, events, run } = handoff();
+  assert.equal((await observe(review)).state, "unauthorized");
+  assert.equal((await observe(review, { ...approval, requestDigest: sha256("other") })).state, "unauthorized");
+  for (const project of ["shadow0378_codeguardian-ai", "unrelated"]) {
+    const destination = { ...review.destination, project };
+    assert.equal((await observe({ ...review, destination }, approval)).state, "invalid-request");
+  }
+  const subset = setup();
+  assert.equal((await observe({ ...subset.review, operationId: "subset" }, { ...subset.approval,
+    requestDigest: prepareBaseline({ ...subset.review, operationId: "subset" }, pins)!.requestDigest })).state, "source-rejected");
+  Object.assign(host.scanner, { scannerDigest: sha256("unknown") });
+  assert.equal((await run()).state, "source-rejected");
+  assert.deepEqual(events, []);
+});
+
+test("handoff rejects stale identity, candidate exports, unreviewed configuration and fake confirmation", async () => {
+  for (const change of [{ manifestDigest: sha256("complete backend tree") }, { requestDigest: sha256("previous lease") },
+    { baseCommit: "b".repeat(40) }, { kind: "candidate" }, { repository: "other/repo" }, { externalConfirmation: true }]) {
+    const { view, run, events } = handoff();
+    Object.assign(view.identity, change);
+    assert.equal((await run()).state, "source-rejected");
+    assert.deepEqual(events, ["head", "acquire", "release"]);
+  }
+  for (const extra of [{ candidate: "not allowed" }, { cwd: "." }, { settings: {} }, { discard() {} }]) {
+    const { view, run, events } = handoff();
+    Object.assign(view, extra);
+    assert.equal((await run()).state, "source-rejected");
+    assert.equal(events.at(-1), "release");
+  }
+  const promoted = handoff();
+  Object.assign(promoted.capture, { verified: true });
+  assert.equal((await promoted.run()).state, "attribution-unavailable");
+  assert.equal(promoted.events.at(-1), "release");
+});
+
+for (const problem of ["LF to CRLF", "CRLF to LF", "missing", "extra", "case", "hard link", "symlink", "modified"]) {
+  test(`handoff refuses ${problem} without sending any bytes to the scanner double`, async () => {
+    const { run, entries, events } = handoff(problem === "CRLF to LF" ? original : lf);
+    const target = entries.find(file => file.path === repairTarget)!;
+    if (problem === "LF to CRLF") Object.assign(target, { bytes: Buffer.from(original) });
+    if (problem === "CRLF to LF") Object.assign(target, { bytes: Buffer.from(lf) });
+    if (problem === "missing") entries.pop();
+    if (problem === "extra") entries.push({ ...target, path: "tsconfig.json" });
+    if (problem === "case") Object.assign(target, { path: repairTarget.toUpperCase() });
+    if (problem === "hard link") Object.assign(target, { links: 2 });
+    if (problem === "symlink") Object.assign(target, { kind: "symlink" });
+    if (problem === "modified") target.bytes[0]++;
+    assert.equal((await run()).state, "source-rejected");
+    assert.deepEqual(events, ["head", "acquire", "measure", "release"]);
+  });
+}
+
+test("the scanner copy and the owner view are independently remeasured, including changes during capture", async () => {
+  for (const side of ["copy", "owner"]) {
+    const { host, entries, run, events } = handoff();
+    if (side === "copy") {
+      const simulate = host.scanner.simulate;
+      host.scanner.simulate = async (...args) => {
+        args[2]()[0].bytes[0]++;
+        return simulate(...args);
+      };
+    } else {
+      const capture = host.transport.capture;
+      host.transport.capture = async (...args) => {
+        entries[0].bytes[0]++;
+        return capture(...args);
+      };
+    }
+    assert.equal((await run()).state, "source-rejected");
+    assert.equal(events.includes("capture"), side === "owner");
+    assert.deepEqual(events.slice(-2), ["measure", "release"]);
+  }
+});
+
+test("cancellation interrupts a pending read or scanner double, revokes its access and awaits owner cleanup", async () => {
+  for (const phase of ["read", "scanner"]) {
+    const { host, view, run, events } = handoff();
+    const stop = new AbortController();
+    let lateRead: Parameters<typeof host.scanner.simulate>[2] | undefined;
+    const hang = () => {
+      stop.abort("private");
+      return new Promise<never>(() => {});
+    };
+    if (phase === "read") view.readAll = hang;
+    else host.scanner.simulate = async (_spec, _input, read) => {
+      lateRead = read;
+      return hang();
+    };
+    const result = await run(stop.signal);
+    assert.equal(result.state, "cancelled");
+    if (phase === "scanner") assert.throws(() => lateRead!());
+    assert.equal(events.at(-1), "release");
+    assert.ok(!events.includes("poll"));
+  }
+});
+
+test("a failed scanner or partial initialization cannot strand a view or leak owner diagnostics", async () => {
+  for (const failure of ["scanner", "initialization", "lease"]) {
+    const { host, run, events, lease } = handoff();
+    if (failure === "scanner") host.scanner.simulate = async () => { throw new Error("private"); };
+    if (failure === "initialization") host.withBaseline = async () => {
+      events.push("partial", "release");
+      return "disposed";
+    };
+    if (failure === "lease") lease.abort();
+    const result = await run();
+    assert.equal(result.state, failure === "scanner" ? "submission-uncertain" : "source-rejected");
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+    assert.equal(events.filter(e => e === "release").length, 1);
+    assert.ok(!events.includes("poll"));
+  }
+});
+
+test("cancellation during owner cleanup cannot publish the buffered observation or release the claim early", async () => {
+  const { host, run, events } = handoff();
+  const owner = host.withBaseline;
+  const cancel = new AbortController();
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  let finish!: () => void;
+  const cleanup = new Promise<void>(resolve => { finish = resolve; });
+  host.withBaseline = async (...args) => {
+    const status = await owner(...args);
+    release();
+    await cleanup;
+    return status;
+  };
+  const result = run(cancel.signal);
+  await ready;
+  cancel.abort();
+  assert.equal((await run()).state, "replayed");
+  finish();
+  assert.equal((await result).state, "cancelled");
+  assert.equal(events.filter(e => e === "release").length, 1);
+});
+
+test("cleanup failure vetoes otherwise complete evidence and blocks a fresh operation", async () => {
+  const { host, run, review, approval, observe, events } = handoff();
+  const owner = host.withBaseline;
+  host.withBaseline = async (...args) => {
+    await owner(...args);
+    throw new Error("private staging root");
+  };
+  const result = await run();
+  assert.equal(result.state, "cleanup-unconfirmed");
+  assert.doesNotMatch(JSON.stringify(result), /private|issueKey|evidenceDigest/);
+  const next = { ...review, operationId: "next" };
+  const nextApproval = { ...approval, requestDigest: prepareBaseline(next, pins)!.requestDigest };
+  assert.equal((await observe(next, nextApproval)).state, "cleanup-unconfirmed");
+  assert.deepEqual(events.slice(-3), ["capture", "measure", "release"]);
+});
+
+test("duplicate, late and unawaited owner visits cannot submit a second time or publish a result", async () => {
+  for (const behavior of ["duplicate", "unawaited"]) {
+    const { host, view, run, events } = handoff();
+    let retained: Parameters<typeof host.withBaseline>[1] | undefined;
+    host.withBaseline = async (_identity, visit, signal) => {
+      retained = visit;
+      if (behavior === "duplicate") await visit(view, signal);
+      void visit(view, signal);
+      return "disposed";
+    };
+    assert.equal((await run()).state, behavior === "duplicate" ? "source-rejected" : "cleanup-unconfirmed");
+    const count = events.length;
+    await retained!(view, new AbortController().signal);
+    assert.equal(events.length, count);
+    assert.equal(events.filter(e => e === "scan-double").length, behavior === "duplicate" ? 1 : 0);
   }
 });

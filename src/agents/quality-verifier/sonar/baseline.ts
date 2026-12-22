@@ -5,6 +5,7 @@ import { validateSourceManifest, type SourceManifest } from "../shared/manifest.
 import { canonicalDigest, fields, identifier, inventory, timestamp } from "./binding.js";
 import { invocation, stagedFiles, submittedTask, type ScannerExit, type ScannerInvocation, type ScannerStage } from "./controlled.js";
 import type { MockAnalysis } from "./evidence.js";
+import { matchesHandoff, withBaselineSource, type MockHandoffHost } from "./handoff.js";
 import type { MockClock, MockCommand } from "./lifecycle.js";
 import { matchesRead } from "./main-context.js";
 import { profile, verificationDestination, type ScannerPins } from "./scanner.js";
@@ -60,7 +61,7 @@ export function prepareBaseline(review: BaselineReview, pins: ScannerPins) {
   }
 }
 
-type Request = NonNullable<ReturnType<typeof prepareBaseline>>;
+export type BaselineRequest = NonNullable<ReturnType<typeof prepareBaseline>>;
 type BaselineAnalysis = Omit<MockAnalysis, "target" | "otherFindings"> & {
   readonly target: MockAnalysis["target"] | null;
   readonly buildString: string | null;
@@ -75,14 +76,14 @@ export interface MockBaselineStage extends Pick<ScannerStage, "readAll" | "scann
 export interface MockBaselineHost {
   readonly mode: "simulated-baseline-only/v1";
   readonly pins: ScannerPins;
-  open(request: Request, signal: AbortSignal): MockBaselineStage;
+  open(request: BaselineRequest, signal: AbortSignal): MockBaselineStage;
   readonly transport: EvidenceTransport<BaselineAnalysis>;
 }
 
 const offline = { kind: "mock-baseline-observation/v1", verified: false, externalConfirmation: false,
   candidateAnalyzed: false, repairVerified: false } as const;
 type Failure = "disabled" | "invalid-request" | "unauthorized" | "expired" | "replayed" | "cancelled" |
-  "source-rejected" | "unsupported-configuration" | "submission-uncertain" | "analysis-failed" |
+  "source-rejected" | "cleanup-unconfirmed" | "unsupported-configuration" | "submission-uncertain" | "analysis-failed" |
   "attribution-unavailable" | "incomplete-evidence" | "inconsistent-scope";
 export type BaselineResult = typeof offline & (
   | { readonly state: Failure }
@@ -91,7 +92,7 @@ export type BaselineResult = typeof offline & (
       readonly evidenceDigest: string }
 );
 
-function measure(stage: MockBaselineStage, request: Request, expected: SourceManifest) {
+function measure(stage: MockBaselineStage, request: BaselineRequest, expected: SourceManifest) {
   const origin = stage.provenance;
   if (!fields(origin, "kind", "repository", "baseCommit") || origin.kind !== request.provenance ||
       origin.repository !== request.repository || origin.baseCommit !== request.baseCommit ||
@@ -117,7 +118,7 @@ interface Observation {
   readonly completed: number;
 }
 
-function evaluate(request: Request, observation: Observation, capture: Capture<BaselineAnalysis>, now: number): BaselineResult {
+function evaluate(request: BaselineRequest, observation: Observation, capture: Capture<BaselineAnalysis>, now: number): BaselineResult {
   const { command, previous, submitted, completed } = observation;
   const { taskId, analysisId, operationDigest } = command;
   if (!fields(capture, "status", "operationDigest", "snapshot", "analysis", "pageCount", "pages") ||
@@ -150,20 +151,22 @@ function evaluate(request: Request, observation: Observation, capture: Capture<B
 }
 
 /** One owner per isolated main context. Claims are in memory only; interruption never implies non-submission. */
-export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost) {
+export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost | MockHandoffHost) {
   const operations = new Set<string>();
   const tasks = new Set<string>();
   const analyses = new Set<string>();
   let active = false;
   let uncertain = false;
+  let cleanupFailed = false;
   return async function observe(review: BaselineReview, approval?: MockBaselineApproval,
                                 cancel?: AbortSignal): Promise<BaselineResult> {
-    if (host?.mode !== "simulated-baseline-only/v1") return stopped("disabled");
+    if (host?.mode !== "simulated-baseline-only/v1" && host?.mode !== "simulated-baseline-handoff/v1") return stopped("disabled");
     const request = prepareBaseline(review, host.pins);
     if (!request) return stopped("invalid-request");
     if (!approval || !fields(approval, "kind", "scope", "requestDigest") || approval.kind !== "mock-baseline-approval/v1" ||
         approval.scope !== request.scope || approval.requestDigest !== request.requestDigest) return stopped("unauthorized");
     if (active || operations.has(request.operationId)) return stopped("replayed");
+    if (cleanupFailed) return stopped("cleanup-unconfirmed");
     if (uncertain) return stopped("submission-uncertain");
     active = true;
     const { operationDigest, destination, expiresAt } = request;
@@ -186,65 +189,79 @@ export function createBaselineObserver(clock: MockClock, host?: MockBaselineHost
       }
       guard();
       operations.add(request.operationId);
+      if (host.mode === "simulated-baseline-handoff/v1" && !matchesHandoff(host, request, review.manifest)) {
+        return stopped("source-rejected");
+      }
       const { transport } = host;
       const head = Object.freeze({ ...operation, action: "submit" } as const);
       const previous = await bounded(signal, () => checkHead(transport, head, destination, signal));
       guard();
       if (previous === undefined) return stopped("unsupported-configuration");
       failure = "source-rejected";
-      const stage = host.open(request, signal);
-      let submitted: number;
-      let taskId: string | undefined;
-      try {
-        if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
-        const spec = invocation("baseline", request.buildString ?? undefined);
-        submitted = guard();
-        uncertain = true;
-        failure = "submission-uncertain";
-        const exit = await bounded(signal, () => stage.simulate(spec, signal));
+      const inspect = async (stage: MockBaselineStage, activeSignal: AbortSignal): Promise<BaselineResult> => {
+        let submitted: number;
+        let taskId: string | undefined;
+        try {
+          if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
+          const spec = invocation("baseline", request.buildString ?? undefined);
+          activeSignal.throwIfAborted();
+          submitted = guard();
+          uncertain = true;
+          failure = "submission-uncertain";
+          const exit = await bounded(activeSignal, () => stage.simulate(spec, activeSignal));
+          guard();
+          taskId = submittedTask(exit, operationDigest, request);
+          if (!taskId || tasks.has(taskId)) return stopped("submission-uncertain");
+          tasks.add(taskId);
+          if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
+        } finally {
+          if (stage.dispose() !== "disposed") throw new Error("Unconfirmed cleanup");
+        }
         guard();
-        taskId = submittedTask(exit, operationDigest, request);
-        if (!taskId || tasks.has(taskId)) return stopped("submission-uncertain");
-        tasks.add(taskId);
-        if (!measure(stage, request, review.manifest)) return stopped("source-rejected");
-      } finally {
-        if (stage.dispose() !== "disposed") throw new Error("Unconfirmed cleanup");
+        failure = "attribution-unavailable";
+        const poll = Object.freeze({ ...operation, action: "poll", taskId } as const);
+        let processing = false;
+        for (let i = 0; i < 5; i++) {
+          const task = await bounded(activeSignal, () => transport.poll(poll, destination, activeSignal));
+          const completed = guard();
+          if (!("reply" in task) || !fields(task, "destination", "reply") || !isDeepStrictEqual(task.destination, destination)) {
+            return stopped("attribution-unavailable");
+          }
+          const { reply } = task;
+          if (reply.operationDigest !== operationDigest || reply.taskId !== taskId) return stopped("attribution-unavailable");
+          if (reply.status === "completed") {
+            const { analysisId } = reply;
+            if (!fields(reply, "operationDigest", "status", "taskId", "analysisId") || !identifier(analysisId) ||
+                analysisId === previous || analyses.has(analysisId)) return stopped("attribution-unavailable");
+            analyses.add(analysisId);
+            uncertain = false;
+            const command = Object.freeze({ ...operation, action: "retrieve", taskId, analysisId } as const);
+            const capture = await bounded(activeSignal, () => transport.capture(command, destination, activeSignal));
+            const now = guard();
+            if (capture.status !== "synthetic-capture/v1") return stopped("attribution-unavailable");
+            const result = evaluate(request, { command, previous, submitted, completed }, capture, now);
+            guard();
+            return result;
+          }
+          if (!fields(reply, "operationDigest", "status", "taskId")) return stopped("attribution-unavailable");
+          if (reply.status === "failed" || reply.status === "cancelled") {
+            uncertain = false;
+            return stopped(reply.status === "failed" ? "analysis-failed" : "cancelled");
+          }
+          if (reply.status === "processing") processing = true;
+          else if (reply.status !== "pending" || processing) return stopped("attribution-unavailable");
+        }
+        return stopped("incomplete-evidence");
+      };
+      if (host.mode === "simulated-baseline-only/v1") return await inspect(host.open(request, signal), signal);
+      const result = await withBaselineSource(host, request, review.manifest, signal, (stage, lease) =>
+        inspect(stage, lease).catch(() => stopped(failure)));
+      if (result === "cleanup-unconfirmed") {
+        cleanupFailed = true;
+        return stopped(result);
       }
       guard();
-      failure = "attribution-unavailable";
-      const poll = Object.freeze({ ...operation, action: "poll", taskId } as const);
-      let processing = false;
-      for (let i = 0; i < 5; i++) {
-        const task = await bounded(signal, () => transport.poll(poll, destination, signal));
-        const completed = guard();
-        if (!("reply" in task) || !fields(task, "destination", "reply") || !isDeepStrictEqual(task.destination, destination)) {
-          return stopped("attribution-unavailable");
-        }
-        const { reply } = task;
-        if (reply.operationDigest !== operationDigest || reply.taskId !== taskId) return stopped("attribution-unavailable");
-        if (reply.status === "completed") {
-          const { analysisId } = reply;
-          if (!fields(reply, "operationDigest", "status", "taskId", "analysisId") || !identifier(analysisId) ||
-              analysisId === previous || analyses.has(analysisId)) return stopped("attribution-unavailable");
-          analyses.add(analysisId);
-          uncertain = false;
-          const command = Object.freeze({ ...operation, action: "retrieve", taskId, analysisId } as const);
-          const capture = await bounded(signal, () => transport.capture(command, destination, signal));
-          const now = guard();
-          if (capture.status !== "synthetic-capture/v1") return stopped("attribution-unavailable");
-          const result = evaluate(request, { command, previous, submitted, completed }, capture, now);
-          guard();
-          return result;
-        }
-        if (!fields(reply, "operationDigest", "status", "taskId")) return stopped("attribution-unavailable");
-        if (reply.status === "failed" || reply.status === "cancelled") {
-          uncertain = false;
-          return stopped(reply.status === "failed" ? "analysis-failed" : "cancelled");
-        }
-        if (reply.status === "processing") processing = true;
-        else if (reply.status !== "pending" || processing) return stopped("attribution-unavailable");
-      }
-      return stopped("incomplete-evidence");
+      return typeof result === "string" ? stopped(result) : result;
     } catch {
       return stopped(cancel?.aborted ? "cancelled" : timer?.aborted ? "expired" : failure);
     } finally {
