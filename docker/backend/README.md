@@ -1,4 +1,4 @@
-# Backend verification toolchain — D3D.2A (not approved for build or execution)
+# Backend verification toolchain — D3D.2B (not approved for build or execution)
 
 This is a recipe for the **dependency layer**, not an executable verifier. The
 [backend preparation contract](../../src/agents/quality-verifier/project/backend-image.ts)
@@ -6,40 +6,35 @@ accepts three files, not a Dockerfile or a harness. It returns `image: "unavaila
 The recipe deliberately exits unsuccessfully by default. No build, runtime or
 repair authority follows from this directory, a tag, a label or a preparation digest.
 
-## Toolchain decision required before build
+## Candidate toolchain inputs (operator metadata, not authentication)
 
-`dfb4d49` pinned Node 24.18.0 for the synthetic verifier. `ba8fdb6` pinned
-that Node version and **npm 12.2.3** for the backend; npm was a local
-compatibility target, not a version inferred from lockfile v3. The reported
-Node 24.18.0 release archive lists npm **11.16.0**. That is not an inspection
-of a particular image. If the selected image has that bundle, the first
-network-disabled version check fails before `npm ci`. Keep that check.
-
-- **Recommended if the mismatch is confirmed:** retain the approved tools.
-  Separately review npm 12.2.3's provenance, Node engine compatibility, exact
-  distribution and independent SHA-512 integrity pin. Approve a versioned
-  bootstrap specification and revised recipe *before* fetching anything. Verify
-  the archive before extraction, install without lifecycle scripts or implicit
-  dependency resolution, and check the selected binary, ownership and version
-  in the common base before dependency installation and in the final image.
-  This is a separate builder input and network permission, not an addition to
-  the project context or a floating global install. Re-pin controls and review
-  build, tooling and preparation identities. No bootstrap is implemented here.
-- **Alternative:** explicitly approve a versioned contract revision for the
-  inspected bundle. First qualify lockfile, script suppression, optional native
-  packages and installed graph parity. Revise the recipe, tests, tool pins and
-  downstream identities together. Do not reinterpret v1 or relax its check.
+- Platform: `linux/amd64`. Base: `docker.io/library/node:24.18.0-bookworm@sha256:4e9cb555d708e0829c9d93e5eeae9dfab0617b832ca436a690680e0fca735ef5`.
+- Node 24.18.0 satisfies npm 12.2.3's reported `^22.22.2 || ^24.15.0 || >=26.0.0`.
+  The release bundle reportedly has npm 11.16.0. Never use it to install npm or
+  project dependencies. Fetch `https://registry.npmjs.org/npm/-/npm-12.2.3.tgz`
+  without redirects in a disposable stage. Required SRI of the compressed bytes:
+  `sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==`.
+- The bootstrap stage mounts that archive read-only, with networking off. Node
+  computes SHA-512 and compares the full canonical SRI before tar runs. Replace
+  the bundled CLI tree without lifecycle scripts or dependency resolution; stop
+  on path or version mismatch. Both dependency and final stages inherit this
+  same root-owned, non-writable CLI. The archive, version-check caches and npm ci
+  workspace are not final-image inputs. Builder storage still needs cleanup.
+- `backendToolchainSpec` binds these candidates, the v1 definition digest and
+  the two builder controls under `backend-toolchain-build/v1`. Its SHA-256 is
+  a specification comparison, not an image ID, execution identity or approval.
+  The original three-input v1 receipt alone cannot establish this specification.
 
 ## Controlled build plan (blocked)
 
-1. Independently authenticate the **linux/amd64 platform manifest** for
-   `node:24.18.0-bookworm` and record its full `sha256:` plus 64 lowercase hex
-   digits. No reviewed value is available. Reject a tag alone, a multi-platform
-   index, a local image ID or a fixture digest. Review the base layers, environment,
-   configuration, inherited build triggers, volumes, Git and tool provenance.
-   Require Node 24.18.0, bundled npm 12.2.3 and root-owned, non-redirected system
-   Git supporting SHA-1 and SHA-256. A mismatch **stops** preparation; no npm
-   self-upgrade, package-manager fallback or silent policy edit.
+1. Independently authenticate the repository and **linux/amd64 child manifest**
+   above. Confirm the index-to-child mapping, OS/architecture, config, layers,
+   inherited triggers, volumes, environment, curl, tar, Node and root-owned system
+   Git (SHA-1 and SHA-256). The multi-platform index, any upstream parent image,
+   attestation manifests, config digest and eventual local output image ID have
+   different roles. None can replace this platform manifest. Authenticate npm's
+   publisher, exact archive, integrity and bundled contents independently. Neither
+   metadata retrieval nor a matching checksum establishes publisher trust.
 2. Authenticate a trusted builder and a separate review of the raw recipe and
    `Dockerfile.dockerignore` bytes, frontend version, base, platform, install argv
    and the three input hashes. Record these as a build specification *outside* the
@@ -69,15 +64,15 @@ network-disabled version check fails before `npm ci`. Keep that check.
    credentials, npm/user config, local dependencies, runs, temp, frontend, source,
    tests, candidates or staged support files. Reconcile and remove only owned
    context entries on every outcome; unconfirmed disposal blocks acceptance.
-4. Obtain explicit one-build and network approvals for the pinned base and locked
-   public npm artifacts. Use an isolated local BuildKit builder supporting heredocs
-   and network isolation, no untrusted caches, implicit proxies, secrets, SSH,
-   extra contexts or entitlements. Target `toolchain`, `linux/amd64`, only build
-   argument `BASE_DIGEST` (authenticated above), no cache reuse, local load only,
-   a fresh `codeguardian-backend:toolchain-<review-id>` tag; refuse collisions.
-   Never target `codeguardian-verifier:synthetic-v1`. Restrict egress externally:
-   only the base fetch and `npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund`
-   need downloads. Lock v3 pins integrity. Disable esbuild's install hook despite
+4. Obtain explicit one-build, local-load and network approvals for the pinned
+   base, npm archive and locked public packages. Use an isolated local BuildKit
+   builder supporting heredocs and read-only stage mounts, no untrusted caches,
+   implicit proxies, secrets, SSH, extra contexts, build arguments or entitlements.
+   Confirm the reported `desktop-linux` builder (Buildx 0.39.0, BuildKit 0.35.2),
+   frontend and local store. Refuse tag collisions. Never target the synthetic
+   verifier. Restrict egress externally to the base fetch, archive acquisition and
+   `npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund`
+   downloads. Lock v3 pins integrity. Disable esbuild's install hook despite
    `allowScripts`; Linux needs optional `@esbuild/linux-x64` 0.28.2. The other
    install hook, fsevents, is Darwin-only. Do not install at runtime.
 5. Independently inspect the resulting content ID, platform, base lineage, layers,
@@ -88,12 +83,33 @@ network-disabled version check fails before `npm ci`. Keep that check.
    identical image bytes from locked inputs. The synthetic `inspectImage` and
    `confinement()` validate a different image, payload and mount policy.
 
+### Proposed PowerShell invocation — review only
+
+Only after all preflight checks and approvals above. The trusted host must hold
+exclusive control of a freshly measured private absolute `$stage` directory with
+`controls/` (two raw files) and `context/` (three raw files). It must verify the
+CLI path, builder, empty destination tag and sanitized environment separately.
+This invocation does not stage files, authenticate them or authorize a build.
+
+```powershell
+$docker = Join-Path $env:LOCALAPPDATA 'Programs\DockerDesktop\resources\bin\docker.exe'
+if (-not $stage -or -not [IO.Path]::IsPathRooted($stage)) { throw 'Missing private stage' }
+$recipe = Join-Path $stage 'controls\Dockerfile' -ErrorAction Stop
+$context = Join-Path $stage 'context' -ErrorAction Stop
+& $docker --context desktop-linux buildx build --builder desktop-linux `
+  --platform linux/amd64 --target toolchain --no-cache --load `
+  --file $recipe --tag codeguardian-backend:toolchain-d3d2b $context
+if ($LASTEXITCODE -ne 0) { throw 'Backend toolchain build failed' }
+```
+
 ## Before any genuine verifier can use it
 
 - **Layout gate:** revisions without `docker/backend` remain valid for existing
   offline workflows, never evidence of a build. If present, the directory must
   contain exactly the pinned regular Dockerfile, Dockerfile.dockerignore and
-  README.md. The tree reader checks Git blob IDs without opening any non-source
+  README.md as one set. The complete `3aec218` set remains recognizable only
+  for compatibility; neither it nor an absent directory establishes the new
+  specification. Never mix revisions. The reader checks Git IDs without opening non-source
   blobs for baseline observation. Paired reconstruction additionally checks the
   two controls' raw SHA-256 values. Documentation is not a builder control.
   Nothing here is exported or staged. Recheck the pins against actual raw Git

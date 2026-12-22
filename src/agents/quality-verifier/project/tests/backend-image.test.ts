@@ -5,10 +5,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { sha256 } from "../../../code-repair/workspace.js";
-import { backendBuildControls, backendBuildDigest, backendImageDefinition, prepareBackendImage, type BackendImageReview } from "../backend-image.js";
+import { backendBuildControls, backendBuildDigest, backendImageDefinition, backendToolchainDigest, backendToolchainSpec,
+  prepareBackendImage, type BackendImageReview } from "../backend-image.js";
 import { backendInventory, backendSources, repairTarget, validateBackendInventory } from "../backend-inventory.js";
 import { prepareBackend, type BackendReview } from "../backend-profile.js";
-import { createBaselineAcquisition, reconstructBackend } from "../backend.js";
+import { createBaselineAcquisition, reconstructBackend, reconstructStagingInputs } from "../backend.js";
 import { dockerPolicy, dockerSuiteHash, imageLabels, validImage } from "../docker-profile.js";
 import { backendFixture, baselineFixture, reviewFor } from "./backend-fixture.js";
 import { mockImage } from "./docker-fixture.js";
@@ -144,11 +145,17 @@ test("reconstruction recognizes the two new Sonar documents without exporting th
 
 // The staged regression tree deliberately has no builder controls. Model the exact Git
 // references without supplying their blobs: only baseline observation may accept this.
-const directory = [
+const previousDirectory = [
   ["Dockerfile", "51b7860c9a487a80b437d4e36d8e0623f4283d5956d4067dc33c8dcc4c93cef2"],
   ["Dockerfile.dockerignore", "6263fd4bbd40011e95c58cb5fc227f22cdeb40cca7ac77893da125c8447d3ded"],
   ["README.md", "96369e66c3da433dfa616f865b7e5fe933474d36c29347be83e2490afb8cf48e"]
 ].map(([name, missingBlobId]) => ({ path: `docker/backend/${name}`, missingBlobId, bytes: Buffer.alloc(0) }));
+
+const directory = [
+  { ...previousDirectory[0], missingBlobId: "9b338a0fcbc3d03131360739dca4891be91a392ad96d736d0172d5f0a44b0fcc" },
+  previousDirectory[1],
+  { ...previousDirectory[2], missingBlobId: "d9e78a941095a964448cac8e68f30f6e3c14be04f5d21bdce30a0a262a29610f" }
+];
 
 async function observe(t: import("node:test").TestContext, files: readonly { path: string; bytes: Buffer; mode?: string; missingBlobId?: string }[]) {
   const { git, manifest, owner } = await baselineFixture(t, { tree(entries) { entries.push(...files); } });
@@ -164,6 +171,11 @@ test("exact backend directory and absent historical directory preserve the sourc
   assert.ok(historical && current);
   assert.deepEqual(current.baseline, historical.baseline);
   assert.deepEqual(current.sources.map(file => file.path), backendSources);
+  const previous = await observe(t, previousDirectory);
+  assert.deepEqual(previous?.baseline, historical.baseline);
+  assert.deepEqual(previous?.sources, current.sources);
+  assert.equal(await observe(t, [previousDirectory[0], directory[1], directory[2]]), undefined);
+  assert.equal(await observe(t, [directory[0], directory[1], previousDirectory[2]]), undefined);
   const { host, input } = await backendFixture(t, { tree(entries) { entries.push(...directory); } });
   // A matching tree alone cannot substitute for the raw control blobs in a paired review.
   await assert.rejects(reconstructBackend(host, input), { code: "INVALID_BACKEND_INPUT" });
@@ -194,6 +206,76 @@ test("builder controls cannot extend v1 context, compiler inventory, repair scop
   }
   assert.throws(() => prepareBackendImage(review, { ...inputs, controls: backendBuildControls } as typeof inputs));
   assert.equal(prepareBackendImage(review, inputs).executionAuthorized, false);
+});
+
+function pinnedReview(review: BackendImageReview): BackendImageReview {
+  return { ...review, preparationPolicy: "backend-image-preparation/v2", toolchain: structuredClone(backendToolchainSpec),
+    baseImageDigest: backendToolchainSpec.base.digest, buildDefinitionDigest: backendToolchainDigest };
+}
+
+test("v2 binds the exact npm distribution, platform manifest and controls without minting an image or authority", async () => {
+  const { review, inputs } = await fixture();
+  const spec = backendToolchainSpec;
+  assert.equal(backendToolchainDigest, "13e18dea23ce9ec8dc6ec1f617f9742e0f2bd88a3627be70a58ca52e22dc3e82");
+  assert.ok([spec, spec.npm, spec.base, spec.controls, ...spec.controls].every(Object.isFrozen));
+  assert.deepEqual(spec.base, { kind: "platform-manifest", reference: "docker.io/library/node:24.18.0-bookworm",
+    digest: "sha256:4e9cb555d708e0829c9d93e5eeae9dfab0617b832ca436a690680e0fca735ef5" });
+  assert.equal(spec.platform, "linux/amd64");
+  assert.equal(spec.npm.version, "12.2.3");
+  assert.equal(spec.npm.tarball, "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz");
+  const integrity = Buffer.from(spec.npm.integrity.slice(7), "base64");
+  assert.equal(integrity.length, 64);
+  assert.equal(`sha512-${integrity.toString("base64")}`, spec.npm.integrity);
+  const pinned = pinnedReview(review);
+  const receipt = prepareBackendImage(pinned, inputs);
+  const original = prepareBackendImage({ ...review, baseImageDigest: pinned.baseImageDigest }, inputs);
+  assert.equal(receipt.kind, "offline-backend-image-preparation/v2");
+  assert.equal(receipt.buildDefinitionDigest, backendToolchainDigest);
+  assert.equal(receipt.dependencyDigest, original.dependencyDigest);
+  assert.notEqual(receipt.toolingDigest, original.toolingDigest);
+  assert.notEqual(receipt.preparationDigest, original.preparationDigest);
+  assert.equal(receipt.image, "unavailable");
+  assert.equal(receipt.independentImageReviewRequired, true);
+  assert.equal("imageId" in receipt, false);
+  assert.equal(validImage({ ...receipt, imageId: mockImage.imageId }), false);
+  assert.equal(receipt.verified || receipt.executionAuthorized || receipt.repairAuthorized, false);
+  assert.deepEqual(Object.keys(backendImageDefinition.context), paths);
+  for (const file of directory) assert.throws(() => prepareBackendImage(pinned, { ...inputs, files: [...inputs.files, file] }));
+});
+
+test("even a recomputed digest cannot substitute npm, base role, platform or either builder control", async () => {
+  const { review, inputs } = await fixture();
+  const pinned = pinnedReview(review);
+  const { npm, base, controls } = backendToolchainSpec;
+  const other = `sha256:${sha256("wrong platform manifest")}`;
+  for (const change of [
+    { npm: { version: npm.version, tarball: npm.tarball } },
+    ...["", "sha512-invalid", npm.integrity + "\n", npm.integrity.replace("ovm", "avm")].map(integrity => ({ npm: { ...npm, integrity } })),
+    { npm: { ...npm, version: "11.16.0" } }, { npm: { ...npm, tarball: npm.tarball.replace("12.2.3", "latest") } },
+    { platform: "linux/arm64" }, { base: { ...base, reference: "node:latest" } }, { base: { ...base, digest: other } },
+    ...["index", "parent", "attestation", "image-id"].map(kind => ({ base: { ...base, kind } })),
+    ...controls.map(control => ({ controls: controls.map(pin => pin === control ? { ...pin, digest: sha256("tamper") } : pin) })),
+    { controls: [...controls].reverse() }, { approved: true }, { executionAuthorized: true }
+  ]) {
+    const toolchain = { ...backendToolchainSpec, ...change };
+    for (const buildDefinitionDigest of [backendToolchainDigest, sha256(JSON.stringify(toolchain))]) {
+      assert.throws(() => prepareBackendImage({ ...pinned, toolchain, buildDefinitionDigest } as BackendImageReview, inputs));
+    }
+  }
+  for (const change of [{ toolchain: undefined }, { preparationPolicy: backendImageDefinition.policy },
+    { buildDefinitionDigest: backendBuildDigest }, { baseImageDigest: other }, { baseImageDigest: base.digest.toUpperCase() }]) {
+    assert.throws(() => prepareBackendImage({ ...pinned, ...change }, inputs));
+  }
+});
+
+test("a control-free historical tree cannot claim v2 even with the exact pinned specification", async t => {
+  const { inputs } = await fixture();
+  const { host, input } = await backendFixture(t, { imageContext: inputs.files });
+  const review = reviewOf(host.review);
+  const signal = new AbortController().signal;
+  const legacy = await reconstructStagingInputs(host, input, review, signal);
+  assert.equal(legacy.preparation.kind, "offline-backend-image-preparation/v1");
+  await assert.rejects(reconstructStagingInputs(host, input, pinnedReview(review), signal), { code: "INVALID_BACKEND_INPUT" });
 });
 
 test("a deterministic reviewed preparation grants neither an image nor execution or repair", async () => {

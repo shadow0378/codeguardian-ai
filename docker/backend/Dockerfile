@@ -1,11 +1,8 @@
-# D3D.1 toolchain only. Supply this recipe separately from the three-blob context.
-# No default: the host must authenticate the linux/amd64 platform manifest first.
-ARG BASE_DIGEST
-FROM node:24.18.0-bookworm@${BASE_DIGEST} AS base
+# D3D.2B candidate linux/amd64 platform manifest. No tag-only or argument fallback.
+FROM docker.io/library/node:24.18.0-bookworm@sha256:4e9cb555d708e0829c9d93e5eeae9dfab0617b832ca436a690680e0fca735ef5 AS base
 RUN --network=none --mount=type=tmpfs,target=/tmp <<'CHECK'
 set -eu
 test "$(/usr/local/bin/node -p 'process.platform + "/" + process.arch + "/" + process.version')" = linux/x64/v24.18.0
-test "$(npm --version)" = 12.2.3
 test "$(realpath /usr/bin/git)" = /usr/bin/git
 test -f /usr/bin/git
 for path in / /usr /usr/bin /usr/bin/git; do
@@ -18,7 +15,40 @@ for format in sha1 sha256; do
 done
 CHECK
 
-FROM base AS dependencies
+# Fetch only. The archive is never copied into an ancestor of the final image.
+FROM base AS acquisition
+RUN curl --disable --fail --silent --show-error --proto '=https' --output /npm.tgz https://registry.npmjs.org/npm/-/npm-12.2.3.tgz
+
+FROM base AS bootstrap
+RUN --network=none --mount=type=bind,from=acquisition,source=/npm.tgz,target=/tmp/npm.tgz,ro --mount=type=tmpfs,target=/root/.npm <<'CHECK'
+set -eu
+# Compare the complete canonical SRI string; never decode a permissive base64 input.
+/usr/local/bin/node --input-type=commonjs <<'JS'
+const { createHash } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const expected = 'sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==';
+const actual = 'sha512-' + createHash('sha512').update(readFileSync('/tmp/npm.tgz')).digest('base64');
+if (actual !== expected) throw new Error('Invalid npm distribution integrity');
+JS
+# Replace, never overlay, the bundled CLI. Do not invoke npm to install itself.
+cli=/usr/local/lib/node_modules/npm
+test "$(realpath "$cli")" = "$cli"
+test "$(realpath /usr/local/bin/npm)" = "$cli/bin/npm-cli.js"
+rm -rf -- "$cli"
+mkdir "$cli"
+tar --extract --gzip --file=/tmp/npm.tgz --strip-components=1 --no-same-owner --directory="$cli"
+chown -R 0:0 "$cli"
+chmod 0555 "$cli/bin/npm-cli.js" "$cli/bin/npx-cli.js"
+chmod -R a-w "$cli"
+test "$(/usr/local/bin/node -p 'const pkg = require("/usr/local/lib/node_modules/npm/package.json"); pkg.name + "@" + pkg.version')" = npm@12.2.3
+test "$(command -v node)" = /usr/local/bin/node
+test "$(command -v npm)" = /usr/local/bin/npm
+test "$(realpath /usr/local/bin/npm)" = "$cli/bin/npm-cli.js"
+test "$(node --version)" = v24.18.0
+test "$(npm --version)" = 12.2.3
+CHECK
+
+FROM bootstrap AS dependencies
 WORKDIR /build
 COPY --chmod=0444 package-lock.json package.json tsconfig.json ./
 # Match backendImageDefinition.context before allowing npm to see any input.
@@ -35,14 +65,19 @@ RUN --network=none chmod -R a-w node_modules
 
 # Keep npm's cache and the build workspace out of the final stage. The host must
 # mount exactly one reviewed project below (not over) the image dependencies.
-FROM base AS toolchain
+FROM bootstrap AS toolchain
 WORKDIR /opt/codeguardian
 COPY --from=dependencies --chown=0:0 /build/node_modules/ ./node_modules/
 RUN --network=none mkdir project && chmod 0555 . project
 WORKDIR /opt/codeguardian/project
 USER 10001:10001
-RUN --network=none <<'CHECK'
+RUN --network=none --mount=type=tmpfs,target=/tmp <<'CHECK'
 set -eu
+export HOME=/tmp
+test "$(node --version)" = v24.18.0
+test "$(realpath "$(command -v npm)")" = /usr/local/lib/node_modules/npm/bin/npm-cli.js
+test "$(npm --version)" = 12.2.3
+test ! -w /usr/local/lib/node_modules/npm
 test -x /usr/bin/false
 test ! -w ..
 test ! -w ../node_modules

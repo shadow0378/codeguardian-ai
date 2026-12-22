@@ -14,8 +14,8 @@ const context = Object.freeze({
   "tsconfig.json": "8f290db82dd0ce01923f8e874d4679f97bb49f621d42755cafa38d060ac6a762"
 });
 
-// Requirements, not observations about any image. npm is the local compatibility
-// target; the independently inspected base must supply it, or be re-reviewed.
+// Requirements, not observations about any image. v1 records the compatibility
+// target; the separate pinned bootstrap below specifies how v2 obtains npm.
 const tools = Object.freeze({ node: "24.18.0", npm: "12.2.3", typescript: "5.9.3", tsx: "4.23.16",
   nodeTypes: "22.20.8", esbuild: "0.28.2", native: "@esbuild/linux-x64@0.28.2",
   git: "/usr/bin/git", gitFormats: Object.freeze(["sha1", "sha256"]) });
@@ -34,14 +34,27 @@ export const backendBuildDigest = sha256(JSON.stringify(backendImageDefinition))
 // digest is SHA-256 of the raw payload only. These pins are not build approval.
 export const backendBuildControls = Object.freeze([
   Object.freeze({ name: "Dockerfile",
-    sha1: "13437ea5d36ffa66686acf5a2583c0fa865fe527",
-    sha256: "51b7860c9a487a80b437d4e36d8e0623f4283d5956d4067dc33c8dcc4c93cef2",
-    digest: "b4b3323e042b5d0c2712aa460c1a17356ce3d9dfa302c7a21d27eb23e95d9604" }),
+    sha1: "782dbbcb59a711d2730b46e0a65d4002c81ebbb3",
+    sha256: "9b338a0fcbc3d03131360739dca4891be91a392ad96d736d0172d5f0a44b0fcc",
+    digest: "e0d4c732c76142f6b9e0c6ebba4a8acff83a0b7a3314a0680163f72227c7fe97" }),
   Object.freeze({ name: "Dockerfile.dockerignore",
     sha1: "910ae30246ab18e3140a3d553e6ba9c0fb6d608c",
     sha256: "6263fd4bbd40011e95c58cb5fc227f22cdeb40cca7ac77893da125c8447d3ded",
     digest: "3e2736a108db20b5da7a6f46fbc5d617ea1b1d976b02b123c9a6a542c3e63a46" })
 ]);
+
+// Candidate metadata only. Bind the existing context, tools and install argv by
+// digest without reinterpreting v1 or treating either control as a source file.
+export const backendToolchainSpec = Object.freeze({
+  kind: "backend-toolchain-build/v1", preparationPolicy: "backend-image-preparation/v2",
+  definitionDigest: backendBuildDigest, platform: backendImageDefinition.platform, target: "toolchain",
+  base: Object.freeze({ kind: "platform-manifest", reference: `docker.io/library/${backendImageDefinition.base}`,
+    digest: "sha256:4e9cb555d708e0829c9d93e5eeae9dfab0617b832ca436a690680e0fca735ef5" }),
+  npm: Object.freeze({ version: tools.npm, tarball: "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz",
+    integrity: "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" }),
+  controls: backendBuildControls
+} as const);
+export const backendToolchainDigest = sha256(JSON.stringify(backendToolchainSpec));
 
 /** Independently supplied by the private host, not the candidate or an image label. */
 export interface BackendImageReview {
@@ -53,6 +66,8 @@ export interface BackendImageReview {
   readonly platform: string;
   readonly baseImageDigest: string;
   readonly buildDefinitionDigest: string;
+  /** Required exactly for v2. Compared as data, never executed or used as a URL. */
+  readonly toolchain?: typeof backendToolchainSpec;
 }
 
 export interface BackendImageInputs {
@@ -84,20 +99,25 @@ export function prepareBackendImage(review: BackendImageReview, inputs: BackendI
   const { backend, baseImageDigest } = review;
   const plan = prepareBackend(backend);
   const { kind: profile, repository, baseCommit, suiteHash, policyDigest, dependencyDigest, definitionsDigest } = plan;
-  const { policy: preparationPolicy, platform } = backendImageDefinition;
+  const { platform } = backendImageDefinition;
+  const pinned = review.preparationPolicy === backendToolchainSpec.preparationPolicy;
+  const preparationPolicy = pinned ? backendToolchainSpec.preparationPolicy : backendImageDefinition.policy;
+  const buildDefinitionDigest = pinned ? backendToolchainDigest : backendBuildDigest;
   const { compiler, tests, files } = inputs;
   if (typeof baseImageDigest !== "string" || !baseImageDigest.startsWith("sha256:") ||
       !isDigest(baseImageDigest.slice(7)) || /^sha256:([a-f0-9])\1+$/.test(baseImageDigest) ||
+      (pinned && baseImageDigest !== backendToolchainSpec.base.digest) ||
       !isDeepStrictEqual(review, { backend, profile, suiteHash, policyDigest, preparationPolicy, platform,
-        baseImageDigest, buildDefinitionDigest: backendBuildDigest }) ||
+        baseImageDigest, buildDefinitionDigest, ...(pinned ? { toolchain: backendToolchainSpec } : {}) }) ||
       !isDeepStrictEqual(inputs, { compiler, tests, files })) invalid();
   validateBackendInventory(baseCommit, compiler, tests);
   checkContext(plan, files);
 
-  const toolingDigest = sha256(JSON.stringify(["backend-tools/v1", tools, backend.harnessDigest]));
-  const kind = "offline-backend-image-preparation/v1";
+  const toolingDigest = sha256(JSON.stringify(pinned ? ["backend-tools/v2", tools, backendToolchainSpec.npm, backend.harnessDigest]
+    : ["backend-tools/v1", tools, backend.harnessDigest]));
+  const kind = pinned ? "offline-backend-image-preparation/v2" : "offline-backend-image-preparation/v1";
   const identity = { profile, repository, baseCommit, suiteHash, policyDigest, preparationPolicy, platform,
-    baseImageDigest, buildDefinitionDigest: backendBuildDigest, toolingDigest, dependencyDigest, definitionsDigest,
+    baseImageDigest, buildDefinitionDigest, toolingDigest, dependencyDigest, definitionsDigest,
     manifestDigest: context["package.json"], lockfileDigest: context["package-lock.json"], compilerDigest: context["tsconfig.json"] };
   return Object.freeze({ kind, ...identity, preparationDigest: sha256(JSON.stringify([kind, identity])),
     image: "unavailable", independentImageReviewRequired: true, verified: false,
