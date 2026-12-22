@@ -8,6 +8,7 @@ import { prepareBaseline, type BaselineReview } from "../../sonar/baseline.js";
 import type { BaselineSourceView, MockHandoffHost } from "../../sonar/handoff.js";
 import { verificationDestination } from "../../sonar/scanner.js";
 import { pins } from "../../sonar/tests/simulation.js";
+import { VerificationFailure } from "../../workspace.js";
 import type { BaselineSourceApproval, BaselineSourceHost } from "../backend.js";
 import { backendSources, backendTests, repairTarget } from "../backend-inventory.js";
 import { backendRepository } from "../backend-profile.js";
@@ -212,6 +213,54 @@ test("visitor failure revokes before removal and never leaks private details", a
   await assert.rejects(retained.readAll(signal), invalid);
   await absent(await root());
 });
+
+for (const outcome of ["success", "visitor failure", "cancellation", "rejected disposal"]) {
+  test(`unconfirmed cleanup vetoes ${outcome} and keeps ownership outstanding`, async t => {
+    const { host, identity, root } = await setup(t);
+    const provide = createBaselineProvider(host);
+    const controller = new AbortController();
+    const rmdir = fs.rmdir;
+    let retained!: BaselineSourceView;
+    let lease!: AbortSignal;
+    let interrupted = false;
+    const result = provide(identity, async (view, active) => {
+      retained = view;
+      lease = active;
+      const stage = await root();
+      t.mock.method(fs, "rmdir", async (path: string) => {
+        if (path === stage && outcome !== "rejected disposal") {
+          interrupted = true;
+          throw new Error("private removal failure"); // OwnedTree returns false.
+        }
+        await rmdir(path);
+        if (outcome === "rejected disposal" && path === join(stage, "src")) {
+          // Fail the disposal deadline check outside the per-entry filesystem catch.
+          t.mock.method(performance, "now", () => {
+            interrupted = true;
+            throw new Error("private clock failure");
+          }, { times: 1 });
+        }
+      });
+      if (outcome === "visitor failure") throw new Error("private visitor failure");
+      if (outcome === "cancellation") controller.abort();
+    }, controller.signal);
+    await assert.rejects(result, (error: unknown) => {
+      assert.ok(error instanceof VerificationFailure);
+      assert.equal(error.code, unconfirmed.code);
+      assert.equal(error.message, "Cannot confirm backend staging cleanup.");
+      if (outcome === "visitor failure") {
+        assert.ok(error.cause instanceof VerificationFailure);
+        assert.equal(error.cause.code, invalid.code);
+        assert.equal(error.cause.message, "Cannot confirm immutable baseline source.");
+      } else assert.equal(error.cause, undefined);
+      return true;
+    });
+    assert.ok(interrupted && lease.aborted);
+    await assert.rejects(retained.readAll(signal), invalid);
+    await assert.rejects(provide(identity, async () => assert.fail("Repeated visit"), signal), unconfirmed);
+    await rmdir(await root());
+  });
+}
 
 test("cancellation drains an unawaited open read before cleanup and disables the retained reader", async t => {
   const { host, identity, root } = await setup(t);

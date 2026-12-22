@@ -49,10 +49,13 @@ test("reviewed scope matches the TypeScript project and all backend test entries
   const tests = (await readdir(join(root, "src"), { recursive: true })).filter(name => name.endsWith(".test.ts"))
     .map(name => `src/${name.replaceAll("\\", "/")}`);
   validateBackendInventory(revision, compiler, tests);
-  assert.equal(compiler.length, 175);
-  assert.ok(sinceProvider.every(path => compiler.includes(path) && backendInventory(revision).definitions.includes(path) &&
-    !tests.includes(path) && !backendSources.includes(path)));
-  assert.equal(tests.length, 51);
+  assert.equal(compiler.length, 181);
+  assert.equal(tests.length, 52);
+  const { definitions } = backendInventory(revision);
+  assert.equal(new Set(definitions).size, definitions.length);
+  assert.ok(sinceProvider.every(path => compiler.includes(path) && definitions.includes(path) && !backendSources.includes(path)));
+  assert.deepEqual(sinceProvider.filter(path => tests.includes(path)), [runnerTest]);
+  assert.deepEqual(compiler.filter(path => !definitions.includes(path)).sort(), backendSources);
   assert.ok(tests.includes(providerTest) && compiler.includes(providerTest) && !backendSources.includes(providerTest));
   assert.ok(compiler.includes(handoff) && backendInventory(revision).definitions.includes(handoff));
   assert.ok(!tests.includes(handoff) && !backendSources.includes(handoff));
@@ -76,7 +79,12 @@ const evidencePaths = ["src/agents/quality-verifier/project/backend-evidence.ts"
 
 const handoff = "src/agents/quality-verifier/sonar/handoff.ts";
 const providerTest = "src/agents/quality-verifier/project/tests/backend-baseline.test.ts";
-const sinceProvider = ["src/agents/quality-verifier/sonar/authorization.ts", "src/agents/quality-verifier/sonar/claims.ts"];
+const sonarPaths = ["src/agents/quality-verifier/sonar/authorization.ts", "src/agents/quality-verifier/sonar/claims.ts"];
+const runnerTest = "src/agents/quality-verifier/project/tests/backend-runner.test.ts";
+const runnerPaths = [runnerTest, "src/agents/quality-verifier/project/backend-reporter.ts",
+  "src/agents/quality-verifier/project/backend-runner.ts", "src/agents/quality-verifier/project/backend-supervisor.ts",
+  "src/agents/quality-verifier/project/tests/runner-cases.ts", "src/agents/quality-verifier/project/tests/runner-child.ts"].sort();
+const sinceProvider = [...runnerPaths, ...sonarPaths].sort();
 const sinceHandoff = [providerTest, ...sinceProvider].sort();
 const sinceBaseline = [...evidencePaths, handoff, ...sinceHandoff].sort();
 
@@ -85,7 +93,9 @@ for (const [label, commit, compilerCount, testCount, additions] of [
   ["PR #33", "5d9ec8dd4873ec61eab28409b4b1b93f000a6b01", 166, 48, [...baselinePaths, ...sinceBaseline].sort()],
   ["PR #34", "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739", 168, 49, sinceBaseline],
   ["Reconciled handoff", "fb43a15bfd0a09ec9dff9675dc97eb02fd86aa0d", 172, 50, sinceHandoff],
-  ["Baseline provider", "e9d5d7639c5bedfe19ca533cc29426452e2919bb", 173, 51, sinceProvider]
+  ["Baseline source provider", "e9d5d7639c5bedfe19ca533cc29426452e2919bb", 173, 51, sinceProvider],
+  ["Sonar permissions", "bde44ede984955fc7df841f32cf5c92c53d08385", 175, 51, runnerPaths],
+  ["PR #38", "c38fe8f50b558a9fff3a90305b3f3b5b74c13597", 179, 52, sonarPaths]
 ] as const) {
   test(`${label} retains its exact reviewed profile without accepting a downgrade`, () => {
     const { compiler, tests } = backendInventory(commit);

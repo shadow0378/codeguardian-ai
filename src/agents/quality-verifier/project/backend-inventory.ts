@@ -102,7 +102,15 @@ const handoffTests = [...baselineTests, "src/agents/quality-verifier/project/tes
 const handoff = layout(handoffSupport, handoffTests);
 const providerTests = [...handoffTests, "src/agents/quality-verifier/project/tests/backend-baseline.test.ts"];
 const provider = layout(handoffSupport, providerTests);
-const current = layout([...handoffSupport, ...modules("src/agents/quality-verifier/sonar", "authorization", "claims")], providerTests);
+const sonarSupport = modules("src/agents/quality-verifier/sonar", "authorization", "claims");
+const runnerSupport = [...handoffSupport,
+  ...modules("src/agents/quality-verifier/project", "backend-reporter", "backend-runner", "backend-supervisor"),
+  ...modules("src/agents/quality-verifier/project/tests", "runner-cases", "runner-child")];
+const runnerTests = [...providerTests, "src/agents/quality-verifier/project/tests/backend-runner.test.ts"];
+// The two merge parents independently extended the provider layout.
+const permissions = layout([...handoffSupport, ...sonarSupport], providerTests);
+const runner = layout(runnerSupport, runnerTests);
+const current = layout([...runnerSupport, ...sonarSupport], runnerTests);
 export const { tests: backendTests, definitions } = current;
 
 export function backendInventory(baseCommit: string) {
@@ -115,6 +123,8 @@ export function backendInventory(baseCommit: string) {
   if (baseCommit === "9589a7e6e06f4cb64e35d7e5bed9958e59ffe739") return baseline;
   if (baseCommit === "fb43a15bfd0a09ec9dff9675dc97eb02fd86aa0d") return handoff;
   if (baseCommit === "e9d5d7639c5bedfe19ca533cc29426452e2919bb") return provider;
+  if (baseCommit === "bde44ede984955fc7df841f32cf5c92c53d08385") return permissions;
+  if (baseCommit === "c38fe8f50b558a9fff3a90305b3f3b5b74c13597") return runner;
   return current;
 }
 
